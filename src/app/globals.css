@@ -121,3 +121,25 @@ body {
   animation: dustSweep 4.2s ease-in-out infinite;
 }
 
+@keyframes turnVignetteBreathe {
+  0%, 100% {
+    opacity: 0.62;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(0.985);
+  }
+}
+
+.turn-vignette {
+  background: radial-gradient(
+    ellipse at center,
+    transparent 54%,
+    rgba(98, 153, 36, 0.16) 78%,
+    rgba(98, 153, 36, 0.42) 100%
+  );
+  animation: turnVignetteBreathe 2.8s ease-in-out infinite;
+}
+
+

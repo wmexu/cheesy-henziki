@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useI18n } from '@/i18n/I18nProvider';
 import { Icon } from './Icon';
 import { isAudioMuted, setAudioMuted } from '@/lib/audio';
+import { stopAllCardSfx } from '@/lib/cardSfx';
 import { getStoredSoundMuted, saveSoundMuted } from '@/lib/identity';
 
 interface TopBarProps {
@@ -32,6 +33,7 @@ export function TopBar({ subtitle, roomCode }: TopBarProps) {
   const handleToggleSound = useCallback(() => {
     const next = !isAudioMuted();
     setAudioMuted(next);
+    if (next) stopAllCardSfx();
     saveSoundMuted(next);
     setMuted(next);
   }, []);

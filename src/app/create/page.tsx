@@ -434,24 +434,24 @@ export default function CreateLobbyPage() {
             </div>
 
             {settings.musicEnabled !== false && (
-              <div className="grid grid-cols-1 sm:grid-cols-[200px_1fr] gap-2 sm:items-start">
+              <div className="grid grid-cols-1 sm:grid-cols-[200px_minmax(0,1fr)] gap-2 sm:items-start">
                 <span className="text-[13px] text-[#9E9A94] pt-1.5">
                   {t.musicQueueLabel}
                 </span>
-                <div className="space-y-2">
+                <div className="space-y-2 min-w-0">
                   {Array.from({ length: Math.min(musicQueue.length + 1, 10) }).map(
                     (_, slotIdx) => {
                       const chosenNum = musicQueue[slotIdx];
                       const usedBefore = new Set(musicQueue.slice(0, slotIdx));
                       return (
-                        <div key={slotIdx} className="flex items-center gap-2">
+                        <div key={slotIdx} className="flex items-center gap-2 min-w-0">
                           <span className="text-[12px] text-[#9E9A94] tabular-nums w-16 shrink-0">
                             {interpolate(t.musicTrackSlot, { n: slotIdx + 1 })}
                           </span>
                           <select
                             value={chosenNum !== undefined ? String(chosenNum) : 'random'}
                             onChange={(e) => handleQueueChange(slotIdx, e.target.value)}
-                            className="flex-1 min-w-0 h-8 px-2.5 text-[13px] bg-[#3C3935] text-[#E6E3DF] border border-[#45423E] rounded-[2px] focus:outline-none focus:border-[#629924] cursor-pointer"
+                            className="w-[220px] max-w-full min-w-0 truncate h-8 px-2.5 text-[13px] bg-[#3C3935] text-[#E6E3DF] border border-[#45423E] rounded-[2px] focus:outline-none focus:border-[#629924] cursor-pointer"
                           >
                             <option value="random">{t.musicRandom}</option>
                             {MUSIC_CATALOG.filter(
