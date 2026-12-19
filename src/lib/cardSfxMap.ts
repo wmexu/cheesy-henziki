@@ -51,4 +51,10 @@ export const CARD_SFX_URLS: Record<number, string> = {
   48: "https://cdn.freesound.org/previews/324/324277_1134415-lq.mp3",
   49: "https://cdn.freesound.org/previews/209/209772_2012390-lq.mp3",
   50: "https://cdn.freesound.org/previews/507/507361_107780-lq.mp3",
+  51: "https://cdn.freesound.org/previews/877/877983_19512113-lq.mp3",
+  52: "https://cdn.freesound.org/previews/562/562298_11785387-lq.mp3",
+  53: "https://cdn.freesound.org/previews/859/859143_2520418-lq.mp3",
+  54: "https://cdn.freesound.org/previews/451/451824_612689-lq.mp3",
+  55: "https://cdn.freesound.org/previews/325/325295_4438873-lq.mp3",
+  56: "https://cdn.freesound.org/previews/484/484320_7700251-lq.mp3",
 };

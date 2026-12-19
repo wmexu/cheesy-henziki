@@ -321,6 +321,21 @@ export function RoomClient({ code }: RoomClientProps) {
     [code, playerId, syncRoom]
   );
 
+  const handleSecretGrantCard = useCallback(
+    async (cardId: number) => {
+      const res = await fetch(`/api/rooms/${code}/card`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ playerId, action: 'grant', cardId }),
+      });
+      const data = await res.json();
+      if (data?.room) {
+        syncRoom(data.room, data.serverNow);
+      }
+    },
+    [code, playerId, syncRoom]
+  );
+
   const handleSendChat = useCallback(
     async (body: string) => {
       const displayName =
@@ -484,6 +499,7 @@ export function RoomClient({ code }: RoomClientProps) {
           serverClockOffsetMs={serverClockOffsetMs}
           onMove={handleMove}
           onPlayCard={handlePlayCard}
+          onSecretGrantCard={handleSecretGrantCard}
           onGameAction={handleGameAction}
           onRematch={() => handleSettingsAction({ action: 'rematch' })}
           onSendChat={handleSendChat}

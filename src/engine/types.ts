@@ -32,7 +32,7 @@ export const DEFAULT_ROOM_SETTINGS: RoomSettings = {
   variant: 'russian',
   mandatoryCapture: true,
   majorityRule: 'any',
-  timeControl: '5+3',
+  timeControl: '10+5',
   turnDirection: 'cw',
   winCondition: 'last_standing',
   onResignBehavior: 'remove',
@@ -124,6 +124,13 @@ export interface ActiveVisualEffect {
   startedAt: number;
   expiresAt: number;
   miragePieces?: MiragePiece[];
+  /** Card #52 Meteor Strike: exact target dark cell IDs where the 2 meteors smash */
+  impactCells?: number[];
+  /** Card #53 Tsunami & #56 Mega Tsunami: board snapshots before & after wave sweep */
+  tsunamiBeforeBoard?: Record<number, Piece>;
+  tsunamiAfterBoard?: Record<number, Piece>;
+  /** Card #55 Ultra Chaos All Kings: real temporary king promotion flag */
+  allKingsMode?: boolean;
 }
 
 export interface ActivePhysicalEffect {

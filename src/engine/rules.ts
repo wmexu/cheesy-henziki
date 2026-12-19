@@ -25,6 +25,7 @@ export interface CardRuleModifiers {
   truce: boolean;
   bloodHarvest: boolean;
   demotion: boolean;
+  allKings: boolean;
   centerVortex: boolean;
   quarantine: boolean;
   headwind: boolean;
@@ -41,6 +42,7 @@ export function createEmptyModifiers(): CardRuleModifiers {
     truce: false,
     bloodHarvest: false,
     demotion: false,
+    allKings: false,
     centerVortex: false,
     quarantine: false,
     headwind: false,
@@ -49,9 +51,17 @@ export function createEmptyModifiers(): CardRuleModifiers {
 
 export function extractCardModifiers(
   state: GameState,
-  moverColor: PlayerColor
+  moverColor: PlayerColor,
+  now = Date.now()
 ): CardRuleModifiers {
   const mods = createEmptyModifiers();
+
+  // Check Card #55 Ultra Chaos: All Kings (real 10-second king powers!)
+  const activeVisual = state.cards?.activeVisual ?? [];
+  if (activeVisual.some((v) => v.cardId === 55 && v.expiresAt > now)) {
+    mods.allKings = true;
+  }
+
   const activePhysical = state.cards?.activePhysical ?? [];
   if (activePhysical.length === 0) return mods;
 
@@ -619,7 +629,9 @@ export function getLegalMoves(
       if (!piece || piece.owner !== color) continue;
       if (mods.frozenPieceIds.has(piece.id)) continue;
 
-      const effectiveKing = mods.demotion
+      const effectiveKing = mods.allKings
+        ? true
+        : mods.demotion
         ? false
         : piece.king || mods.tempCrownPieceIds.has(piece.id);
       const startedInCenter = mods.centerCells.has(cellId);
@@ -666,7 +678,9 @@ export function getLegalMoves(
       if (!piece || piece.owner !== color) continue;
       if (mods.frozenPieceIds.has(piece.id)) continue;
 
-      const effectiveKing = mods.demotion
+      const effectiveKing = mods.allKings
+        ? true
+        : mods.demotion
         ? false
         : piece.king || mods.tempCrownPieceIds.has(piece.id);
       quiet.push(
@@ -697,8 +711,12 @@ export function getLegalMoves(
   return uniqueQuiet;
 }
 
-export function getLegalMovesForState(state: GameState, color: PlayerColor): Move[] {
-  const mods = extractCardModifiers(state, color);
+export function getLegalMovesForState(
+  state: GameState,
+  color: PlayerColor,
+  now = Date.now()
+): Move[] {
+  const mods = extractCardModifiers(state, color, now);
   return getLegalMoves(state.mode, state.board, color, state.settings, mods);
 }
 

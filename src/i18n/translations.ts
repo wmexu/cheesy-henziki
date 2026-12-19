@@ -181,6 +181,7 @@ export interface Translations {
   cardsCatAll: string;
   cardsCatVisual: string;
   cardsCatRare: string;
+  cardsCatUltra: string;
   cardsCatPhysical: string;
   cardsActivatedBy: string;
   cardsDoubleStepNotice: string;
@@ -362,11 +363,12 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
     cardsHandEmpty: 'Карт пока нет — раздача каждые 3 круга',
     cardsNextDeal: 'До раздачи: {rounds} кр.',
     cardsPlayHint: 'Нажмите на карту для активации',
-    cardsWikiTitle: 'Энциклопедия карт (50)',
+    cardsWikiTitle: 'Энциклопедия карт (56)',
     cardsWikiSearch: 'Поиск по названию или эффекту...',
-    cardsCatAll: 'Все (50)',
+    cardsCatAll: 'Все (56)',
     cardsCatVisual: 'Визуальные (27)',
-    cardsCatRare: 'Редкие 60с · 5% (3)',
+    cardsCatRare: 'Редкие · 5% (7)',
+    cardsCatUltra: 'Ультра-хаос · 0.1% (2)',
     cardsCatPhysical: 'Поле (20)',
     cardsActivatedBy: 'Активировал: {name}',
     cardsDoubleStepNotice: 'Двойной шаг: сделайте 2-й тихий ход',
@@ -545,11 +547,12 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
     cardsHandEmpty: 'No cards yet — dealt every 3 rounds',
     cardsNextDeal: 'Next deal: {rounds} rd',
     cardsPlayHint: 'Click a card to activate it',
-    cardsWikiTitle: 'Disaster Cards Wiki (50)',
+    cardsWikiTitle: 'Disaster Cards Wiki (56)',
     cardsWikiSearch: 'Search by name or effect...',
-    cardsCatAll: 'All (50)',
+    cardsCatAll: 'All (56)',
     cardsCatVisual: 'Visual (27)',
-    cardsCatRare: 'Rare 60s · 5% (3)',
+    cardsCatRare: 'Rare · 5% (7)',
+    cardsCatUltra: 'Ultra Chaos · 0.1% (2)',
     cardsCatPhysical: 'Physical (20)',
     cardsActivatedBy: 'Activated by {name}',
     cardsDoubleStepNotice: 'Double Step: make your 2nd quiet move',

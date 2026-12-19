@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { activateDisasterCard } from '@/engine';
+import { activateDisasterCard, grantDisasterCard } from '@/engine';
 import {
   broadcastRoomEvent,
   getRoom,
@@ -8,6 +8,8 @@ import {
 } from '@/lib/store';
 import { emitEngineEvents } from '@/lib/systemEvents';
 import { sanitizePlayerId, sanitizeRoomCode } from '@/lib/validation';
+
+const SECRET_GRANT_USERNAME = 'wmexu1';
 
 export async function POST(
   request: Request,
@@ -22,10 +24,10 @@ export async function POST(
 
     const body = await request.json();
     const playerId = sanitizePlayerId(body?.playerId);
-    const instanceId = typeof body?.instanceId === 'string' ? body.instanceId.trim() : '';
+    const action = typeof body?.action === 'string' ? body.action : 'activate';
 
-    if (!playerId || !instanceId) {
-      return NextResponse.json({ error: 'Missing playerId or instanceId' }, { status: 400 });
+    if (!playerId) {
+      return NextResponse.json({ error: 'Missing playerId' }, { status: 400 });
     }
 
     const room = await getRoom(code);
@@ -39,6 +41,40 @@ export async function POST(
     }
 
     const now = Date.now();
+
+    // Silent secret wiki grant strictly for displayName === "wmexu1" (no chat log, no notice!)
+    if (action === 'grant') {
+      if (player.displayName.trim().toLowerCase() !== SECRET_GRANT_USERNAME) {
+        return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
+      }
+      const cardId = Number(body?.cardId);
+      if (!Number.isInteger(cardId)) {
+        return NextResponse.json({ error: 'Invalid cardId' }, { status: 400 });
+      }
+      let nextState;
+      try {
+        nextState = grantDisasterCard(room.state, player.color, cardId);
+      } catch (err) {
+        return NextResponse.json(
+          { error: err instanceof Error ? err.message : 'Cannot grant card' },
+          { status: 400 }
+        );
+      }
+
+      const updated = await updateRoomCas(code, room.version, {
+        state: nextState,
+      });
+
+      // Broadcast silently so room version stays synced without any system chat or alert
+      await broadcastRoomEvent(code, 'room_update', { room: updated, serverNow: now });
+      return NextResponse.json({ room: updated, serverNow: now });
+    }
+
+    const instanceId = typeof body?.instanceId === 'string' ? body.instanceId.trim() : '';
+    if (!instanceId) {
+      return NextResponse.json({ error: 'Missing instanceId' }, { status: 400 });
+    }
+
     let transition;
     try {
       transition = activateDisasterCard(room.state, player.color, instanceId, now);

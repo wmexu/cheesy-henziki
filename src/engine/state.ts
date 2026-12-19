@@ -1,4 +1,5 @@
 import {
+  continueStraight,
   getBoardGraph,
   getCellProgress,
   isPromotionCell,
@@ -53,6 +54,13 @@ function cloneCards(cards: DisasterCardsState): DisasterCardsState {
     activeVisual: cards.activeVisual.map((v) => ({
       ...v,
       miragePieces: v.miragePieces ? v.miragePieces.map((m) => ({ ...m })) : undefined,
+      impactCells: v.impactCells ? [...v.impactCells] : undefined,
+      tsunamiBeforeBoard: v.tsunamiBeforeBoard
+        ? cloneBoard(v.tsunamiBeforeBoard)
+        : undefined,
+      tsunamiAfterBoard: v.tsunamiAfterBoard
+        ? cloneBoard(v.tsunamiAfterBoard)
+        : undefined,
     })),
     activePhysical: cards.activePhysical.map((p) => ({
       ...p,
@@ -496,7 +504,7 @@ export function checkAndApplyBlitzAutoMove(
     return { autoMoved: false, result: { state, events: [] } };
   }
 
-  const legal = getLegalMovesForState(state, state.currentTurn);
+  const legal = getLegalMovesForState(state, state.currentTurn, now);
   if (legal.length === 0) {
     return { autoMoved: false, result: { state, events: [] } };
   }
@@ -625,7 +633,7 @@ function advanceAfterElimination(
       };
     }
 
-    const legal = getLegalMovesForState(workingDraft, nextTurn);
+    const legal = getLegalMovesForState(workingDraft, nextTurn, now);
     if (legal.length > 0) {
       return {
         state: {
@@ -737,7 +745,7 @@ export function applyMove(
     return timeoutCheck.result;
   }
 
-  const legalMoves = getLegalMovesForState(state, playerColor);
+  const legalMoves = getLegalMovesForState(state, playerColor, now);
   const matched = legalMoves.find((m) => movesMatch(m, requestedMove));
   if (!matched) {
     throw new Error('Illegal move');
@@ -857,7 +865,7 @@ export function applyMove(
         board: nextBoard,
         cards: nextCards,
       };
-      if (getLegalMovesForState(tempState, playerColor).length > 0) {
+      if (getLegalMovesForState(tempState, playerColor, now).length > 0) {
         stayOnSamePlayer = true;
         nextCards.doubleStepBonusRemaining = 1;
         const hasBlitz = nextCards.activePhysical.some((e) => e.cardId === 45);
@@ -869,10 +877,13 @@ export function applyMove(
 
     if (!stayOnSamePlayer) {
       nextCards.roundMovesInCycle += 1;
-      // Consume #38 Temp Crown for this player once their turn ends
+      // Consume 1 turn of #38 Temp Crown (2 turns total per player)
       for (const eff of nextCards.activePhysical) {
         if (eff.cardId === 38 && eff.remainingPlayers) {
-          eff.remainingPlayers = eff.remainingPlayers.filter((c) => c !== playerColor);
+          const removeIdx = eff.remainingPlayers.indexOf(playerColor);
+          if (removeIdx !== -1) {
+            eff.remainingPlayers.splice(removeIdx, 1);
+          }
         }
       }
       nextCards.activePhysical = nextCards.activePhysical.filter(
@@ -962,7 +973,165 @@ export function activateDisasterCard(
 }
 
 /**
- * Core effect engine for all 50 Disaster Cards (also exported for clean unit testing!).
+ * Secretly grants a specific card into a player's hand with ZERO events/notifications.
+ * Used exclusively by the server-verified secret wiki grant for `wmexu1`.
+ */
+export function grantDisasterCard(
+  state: GameState,
+  playerColor: PlayerColor,
+  cardId: number
+): GameState {
+  if (state.finished) throw new Error('Game is already finished');
+  if (!state.cards?.enabled) throw new Error('Disaster cards are disabled');
+  if (!getDisasterCardDef(cardId)) throw new Error(`Unknown card id: ${cardId}`);
+  if (!state.activePlayers.includes(playerColor)) {
+    throw new Error('Only active players can receive cards');
+  }
+
+  const nextCards = cloneCards(state.cards);
+  if (nextCards.hands[playerColor].length >= 12) {
+    nextCards.hands[playerColor].shift();
+  }
+  nextCards.hands[playerColor].push({
+    instanceId: `c_${nextCards.nextInstanceSeq++}`,
+    cardId,
+    dealtAtRound: nextCards.completedRounds,
+  });
+
+  return {
+    ...state,
+    cards: nextCards,
+  };
+}
+
+/**
+ * Shuffles all pieces across valid dark cells for Card #56 (Ultra Chaos: Mega Tsunami)
+ * so that AT LEAST HALF of all placed pieces start in immediate capture chaos
+ * (diagonally adjacent to an enemy piece with an empty landing square behind!).
+ */
+function buildMegaTsunamiChaoticBoard(
+  mode: GameMode,
+  board: Record<number, Piece>,
+  blockedCells: Set<number>,
+  rng: () => number
+): Record<number, Piece> {
+  const graph = getBoardGraph(mode);
+  const allPieces = Object.values(board).map((p) => ({ ...p }));
+  if (allPieces.length === 0) return {};
+
+  const validCellIds = graph.cells
+    .map((c) => c.id)
+    .filter((id) => !blockedCells.has(id));
+
+  const canPlacePieceOn = (piece: Piece, cellId: number): boolean => {
+    if (piece.owner === 'neutral' || piece.king) return true;
+    return !isPromotionCell(mode, piece.owner, graph.cells[cellId]);
+  };
+
+  // Group pieces by owner so we can interleave hostile pairs in capture range!
+  const byOwner = new Map<string, Piece[]>();
+  for (const p of pickRandomItems(allPieces, allPieces.length, rng)) {
+    const arr = byOwner.get(p.owner) ?? [];
+    arr.push(p);
+    byOwner.set(p.owner, arr);
+  }
+
+  const nextBoard: Record<number, Piece> = {};
+  const reservedEmpty = new Set<number>();
+
+  // Step 1: Build hostile capture-ready pairs (attacker on A, enemy on B adjacent, C empty behind B!)
+  const targetChaosPieces = Math.ceil(allPieces.length * 0.6);
+  let placedCount = 0;
+
+  const shuffledCells = pickRandomItems(validCellIds, validCellIds.length, rng);
+
+  const popOppositePair = (): [Piece, Piece] | null => {
+    const owners = Array.from(byOwner.entries())
+      .filter(([, arr]) => arr.length > 0)
+      .sort((a, b) => b[1].length - a[1].length);
+    if (owners.length < 2) return null;
+    const p1 = owners[0][1].pop()!;
+    const p2 = owners[1][1].pop()!;
+    return [p1, p2];
+  };
+
+  for (const cellA of shuffledCells) {
+    if (placedCount >= targetChaosPieces) break;
+    if (nextBoard[cellA] || reservedEmpty.has(cellA)) continue;
+
+    // Look for a neighbor B that has a straight continuation C (A -> B -> C all free)
+    let chosenB: number | null = null;
+    let chosenC: number | null = null;
+    const corners = pickRandomItems([0, 1, 2, 3], 4, rng);
+    for (const corner of corners) {
+      for (const adj of graph.neighborsByCorner[cellA][corner]) {
+        if (blockedCells.has(adj.cellId) || nextBoard[adj.cellId] || reservedEmpty.has(adj.cellId)) {
+          continue;
+        }
+        const conts = continueStraight(graph, adj.cellId, adj.entryCorner);
+        const freeLand = conts.find(
+          (c) => !blockedCells.has(c.cellId) && !nextBoard[c.cellId]
+        );
+        if (freeLand) {
+          chosenB = adj.cellId;
+          chosenC = freeLand.cellId;
+          break;
+        }
+      }
+      if (chosenB !== null) break;
+    }
+
+    if (chosenB === null || chosenC === null) continue;
+    const pair = popOppositePair();
+    if (!pair) break;
+
+    const [p1, p2] = pair;
+    if (canPlacePieceOn(p1, cellA) && canPlacePieceOn(p2, chosenB)) {
+      nextBoard[cellA] = p1;
+      nextBoard[chosenB] = p2;
+      reservedEmpty.add(chosenC);
+      placedCount += 2;
+    } else if (canPlacePieceOn(p2, cellA) && canPlacePieceOn(p1, chosenB)) {
+      nextBoard[cellA] = p2;
+      nextBoard[chosenB] = p1;
+      reservedEmpty.add(chosenC);
+      placedCount += 2;
+    } else {
+      // Push back if promotion constraint blocked this specific triple
+      byOwner.get(p1.owner)!.push(p1);
+      byOwner.get(p2.owner)!.push(p2);
+    }
+  }
+
+  // Step 2: Place any remaining pieces randomly (first on non-reserved cells, then any free valid cell)
+  const leftovers: Piece[] = [];
+  for (const arr of byOwner.values()) leftovers.push(...arr);
+  const shuffledLeftovers = pickRandomItems(leftovers, leftovers.length, rng);
+
+  for (const piece of shuffledLeftovers) {
+    const primaryPool = validCellIds.filter(
+      (cid) => !nextBoard[cid] && !reservedEmpty.has(cid) && canPlacePieceOn(piece, cid)
+    );
+    const secondaryPool = validCellIds.filter(
+      (cid) => !nextBoard[cid] && canPlacePieceOn(piece, cid)
+    );
+    const anyFreePool = validCellIds.filter((cid) => !nextBoard[cid]);
+    const pool =
+      primaryPool.length > 0
+        ? primaryPool
+        : secondaryPool.length > 0
+        ? secondaryPool
+        : anyFreePool;
+    if (pool.length === 0) break;
+    const cell = pool[Math.floor(rng() * pool.length)];
+    nextBoard[cell] = piece;
+  }
+
+  return nextBoard;
+}
+
+/**
+ * Core effect engine for all 56 Disaster Cards (also exported for clean unit testing!).
  */
 export function applyCardEffectById(
   state: GameState,
@@ -990,9 +1159,99 @@ export function applyCardEffectById(
   // Prune already-expired visual effects
   cards.activeVisual = cards.activeVisual.filter((v) => v.expiresAt > now);
 
-  // ================= VISUAL & RARE VISUAL CARDS (#1..#30) =================
+  // ================= SPECIAL NEW RARE 5% & ULTRA CHAOS 0.1% CARDS (#51–#56) =================
+  if (cardId === 52) {
+    // Meteor Strike (5%): 2 real meteors immediately smash 2 random pieces on the board!
+    const occupiedIds = Object.keys(nextBoard).map(Number);
+    const targets = pickRandomItems(occupiedIds, Math.min(2, occupiedIds.length), rng);
+    for (const cid of targets) {
+      delete nextBoard[cid];
+      events.push({ type: 'meteor_hit', cardId: 52 });
+    }
+    cards.activeVisual = cards.activeVisual.filter((v) => v.cardId !== 52);
+    cards.activeVisual.push({
+      instanceId,
+      cardId: 52,
+      activatedBy: playerColor,
+      startedAt: now,
+      expiresAt: now + 3200,
+      impactCells: targets,
+    });
+
+    let draft: GameState = { ...state, board: nextBoard, cards };
+    draft = checkZeroPieceEliminations(draft, events);
+    if (draft.finished) return { state: draft, events };
+    if (draft.activePlayers.length <= 1) {
+      return advanceAfterElimination(draft, playerColor, events, 'elimination', now, rng);
+    }
+    return { state: draft, events };
+  }
+
+  if (cardId === 53) {
+    // Tsunami (5%): sweeps all pieces off right->left after 3s, drops them back in pairs 2s later to exact same cells!
+    const snap = cloneBoard(nextBoard);
+    const pieceCount = Object.keys(snap).length;
+    const totalMs = 3000 + 3200 + 2000 + Math.ceil(pieceCount / 2) * 180 + 900;
+    cards.activeVisual = cards.activeVisual.filter((v) => v.cardId !== 53 && v.cardId !== 56);
+    cards.activeVisual.push({
+      instanceId,
+      cardId: 53,
+      activatedBy: playerColor,
+      startedAt: now,
+      expiresAt: now + totalMs,
+      tsunamiBeforeBoard: snap,
+      tsunamiAfterBoard: cloneBoard(snap),
+    });
+    return { state: { ...state, board: nextBoard, cards }, events };
+  }
+
+  if (cardId === 55) {
+    // Ultra Chaos 0.1%: All pieces become real kings for 10 seconds!
+    cards.activeVisual = cards.activeVisual.filter((v) => v.cardId !== 55);
+    cards.activeVisual.push({
+      instanceId,
+      cardId: 55,
+      activatedBy: playerColor,
+      startedAt: now,
+      expiresAt: now + 10_000,
+      allKingsMode: true,
+    });
+    return { state: { ...state, board: nextBoard, cards }, events };
+  }
+
+  if (cardId === 56) {
+    // Ultra Chaos 0.1%: Mega Tsunami — washes all pieces off and drops them in chaotic capture-frenzy positions!
+    const beforeSnap = cloneBoard(nextBoard);
+    const blocked = new Set<number>();
+    for (const pe of cards.activePhysical) {
+      if (pe.cardId === 31 || pe.cardId === 46) {
+        for (const c of pe.cells ?? []) blocked.add(c);
+      }
+    }
+    const chaoticBoard = buildMegaTsunamiChaoticBoard(
+      state.mode,
+      beforeSnap,
+      blocked,
+      rng
+    );
+    const pieceCount = Object.keys(chaoticBoard).length;
+    const totalMs = 3000 + 3200 + 2000 + Math.ceil(pieceCount / 2) * 180 + 900;
+    cards.activeVisual = cards.activeVisual.filter((v) => v.cardId !== 53 && v.cardId !== 56);
+    cards.activeVisual.push({
+      instanceId,
+      cardId: 56,
+      activatedBy: playerColor,
+      startedAt: now,
+      expiresAt: now + totalMs,
+      tsunamiBeforeBoard: beforeSnap,
+      tsunamiAfterBoard: cloneBoard(chaoticBoard),
+    });
+    return { state: { ...state, board: chaoticBoard, cards }, events };
+  }
+
+  // ================= VISUAL & RARE VISUAL CARDS (#1..#30, #51, #54) =================
   if (def.category === 'visual' || def.category === 'rare_visual') {
-    const durMs = (def.durationSec ?? 10) * 1000;
+    const durMs = (def.durationSec ?? 20) * 1000;
     const visualEffect: ActiveVisualEffect = {
       instanceId,
       cardId,
@@ -1016,7 +1275,6 @@ export function applyCardEffectById(
       }));
     }
 
-    // Replace existing same-card visual effect to reset timer cleanly
     cards.activeVisual = cards.activeVisual.filter((v) => v.cardId !== cardId);
     cards.activeVisual.push(visualEffect);
 
@@ -1026,7 +1284,7 @@ export function applyCardEffectById(
     };
   }
 
-  // ================= PHYSICAL FIELD EVENTS (#31..#50) =================
+  // ================= PHYSICAL FIELD EVENTS (#31..#50 — 2x duration!) =================
   const existingBlocked = new Set<number>();
   for (const pe of cards.activePhysical) {
     if (pe.cardId === 31 || pe.cardId === 44 || pe.cardId === 46) {
@@ -1042,7 +1300,7 @@ export function applyCardEffectById(
 
   switch (cardId) {
     case 31: {
-      // Sinkhole (2 rounds): 2 random empty dark cells collapse
+      // Sinkhole (4 rounds): 2 random empty dark cells collapse
       const chosen = pickRandomItems(emptyDarkCells, 2, rng);
       if (chosen.length > 0) {
         cards.activePhysical.push({
@@ -1050,7 +1308,7 @@ export function applyCardEffectById(
           cardId: 31,
           activatedBy: playerColor,
           startedAtRound: cards.completedRounds,
-          expiresAtRound: cards.completedRounds + 2,
+          expiresAtRound: cards.completedRounds + 4,
           cells: chosen,
         });
       }
@@ -1058,7 +1316,7 @@ export function applyCardEffectById(
     }
 
     case 32: {
-      // Meteor (triggers after 1 full round): crosshair on 2 random dark cells
+      // Meteor (triggers after 2 full rounds): crosshair on 2 random dark cells
       const allDark = graph.cells.map((c) => c.id);
       const occupiedDark = allDark.filter((id) => Boolean(nextBoard[id]));
       const pool = occupiedDark.length >= 2 ? occupiedDark : allDark;
@@ -1068,8 +1326,8 @@ export function applyCardEffectById(
         cardId: 32,
         activatedBy: playerColor,
         startedAtRound: cards.completedRounds,
-        expiresAtRound: cards.completedRounds + 2,
-        triggerAtRound: cards.completedRounds + 1,
+        expiresAtRound: cards.completedRounds + 4,
+        triggerAtRound: cards.completedRounds + 2,
         triggered: false,
         cells: chosen,
       });
@@ -1077,7 +1335,7 @@ export function applyCardEffectById(
     }
 
     case 33: {
-      // Freeze (1 round): 1 random piece per active player (never their only movable piece!)
+      // Freeze (2 rounds): 1 random piece per active player (never their only movable piece!)
       const frozenIds: string[] = [];
       for (const c of state.activePlayers) {
         const ownedEntries = Object.entries(nextBoard)
@@ -1086,9 +1344,10 @@ export function applyCardEffectById(
         if (ownedEntries.length <= 1) continue;
 
         const movableFroms = new Set(
-          getLegalMovesForState({ ...state, board: nextBoard, cards }, c).map((m) => m.from)
+          getLegalMovesForState({ ...state, board: nextBoard, cards }, c, now).map(
+            (m) => m.from
+          )
         );
-        // Never freeze the sole movable piece of a player
         const safeCandidates = ownedEntries.filter((entry) => {
           if (movableFroms.size <= 1 && movableFroms.has(entry.cellId)) {
             return false;
@@ -1106,23 +1365,23 @@ export function applyCardEffectById(
           cardId: 33,
           activatedBy: playerColor,
           startedAtRound: cards.completedRounds,
-          expiresAtRound: cards.completedRounds + 1,
+          expiresAtRound: cards.completedRounds + 2,
           pieceIds: frozenIds,
         });
       }
       break;
     }
 
-    case 34: // Black Ice (1 round)
-    case 35: // Truce (1 round)
-    case 36: // Blood Harvest (2 rounds)
-    case 37: // Demotion (1 round)
-    case 40: // Center Vortex (2 rounds)
-    case 41: // Quarantine (2 rounds)
-    case 42: // Headwind (1 round)
-    case 48: // Double Step (1 round)
+    case 34: // Black Ice (2 rounds)
+    case 35: // Truce (2 rounds)
+    case 36: // Blood Harvest (4 rounds)
+    case 37: // Demotion (2 rounds)
+    case 40: // Center Vortex (4 rounds)
+    case 41: // Quarantine (4 rounds)
+    case 42: // Headwind (2 rounds)
+    case 48: // Double Step (2 rounds)
     {
-      const rounds = def.durationRounds ?? 1;
+      const rounds = def.durationRounds ?? 2;
       cards.activePhysical = cards.activePhysical.filter((e) => e.cardId !== cardId);
       cards.activePhysical.push({
         instanceId,
@@ -1135,7 +1394,7 @@ export function applyCardEffectById(
     }
 
     case 38: {
-      // Temp Crown (1 turn per active player): 1 random simple man per active player
+      // Temp Crown (2 turns per active player): 1 random simple man per active player
       const crownedIds: string[] = [];
       for (const c of state.activePlayers) {
         const men = Object.values(nextBoard).filter((p) => p.owner === c && !p.king);
@@ -1149,16 +1408,16 @@ export function applyCardEffectById(
           cardId: 38,
           activatedBy: playerColor,
           startedAtRound: cards.completedRounds,
-          expiresAtRound: cards.completedRounds + 2,
+          expiresAtRound: cards.completedRounds + 4,
           pieceIds: crownedIds,
-          remainingPlayers: [...state.activePlayers],
+          remainingPlayers: [...state.activePlayers, ...state.activePlayers],
         });
       }
       break;
     }
 
     case 39: {
-      // Castling Swap (Instant): 2 random non-promoted men of different active players swap cells
+      // Castling Swap (Instant)
       const byOwner = new Map<PlayerColor, number[]>();
       for (const [cidStr, p] of Object.entries(nextBoard)) {
         const cid = Number(cidStr);
@@ -1178,7 +1437,6 @@ export function applyCardEffectById(
         const cell2 = list2[Math.floor(rng() * list2.length)];
         const p1 = nextBoard[cell1];
         const p2 = nextBoard[cell2];
-        // Ensure neither piece lands on its own promotion row
         if (
           !isPromotionCell(state.mode, c1, graph.cells[cell2]) &&
           !isPromotionCell(state.mode, c2, graph.cells[cell1])
@@ -1191,8 +1449,8 @@ export function applyCardEffectById(
     }
 
     case 43: {
-      // Tectonic Shift (Instant): all pieces on 1 random occupied row shift 1 dark cell diagonally if empty & not promotion
-      const sinkholes = extractCardModifiers(state, playerColor).sinkholes;
+      // Tectonic Shift (Instant)
+      const sinkholes = extractCardModifiers(state, playerColor, now).sinkholes;
       const rowsWithPieces = new Map<string, number[]>();
       for (const cidStr of Object.keys(nextBoard)) {
         const cid = Number(cidStr);
@@ -1231,7 +1489,7 @@ export function applyCardEffectById(
     }
 
     case 44: {
-      // Portal (2 rounds): 2 random empty dark cells become paired teleporters
+      // Portal (4 rounds)
       const chosen = pickRandomItems(emptyDarkCells, 2, rng);
       if (chosen.length === 2) {
         cards.activePhysical.push({
@@ -1239,7 +1497,7 @@ export function applyCardEffectById(
           cardId: 44,
           activatedBy: playerColor,
           startedAtRound: cards.completedRounds,
-          expiresAtRound: cards.completedRounds + 2,
+          expiresAtRound: cards.completedRounds + 4,
           cells: chosen,
         });
       }
@@ -1247,21 +1505,21 @@ export function applyCardEffectById(
     }
 
     case 45: {
-      // Blitz Rush (1 round): 7 seconds max per turn, auto random legal move on expire
+      // Blitz Rush (2 rounds): 7 seconds max per turn, auto random legal move on expire
       cards.activePhysical = cards.activePhysical.filter((e) => e.cardId !== 45);
       cards.activePhysical.push({
         instanceId,
         cardId: 45,
         activatedBy: playerColor,
         startedAtRound: cards.completedRounds,
-        expiresAtRound: cards.completedRounds + 1,
+        expiresAtRound: cards.completedRounds + 2,
       });
       cards.turnDeadlineAt = now + BLITZ_TURN_LIMIT_MS;
       break;
     }
 
     case 46: {
-      // Landmine (3 rounds): 1 visible mine on a random empty dark cell
+      // Landmine (6 rounds)
       const chosen = pickRandomItems(emptyDarkCells, 1, rng);
       if (chosen.length === 1) {
         cards.activePhysical.push({
@@ -1269,7 +1527,7 @@ export function applyCardEffectById(
           cardId: 46,
           activatedBy: playerColor,
           startedAtRound: cards.completedRounds,
-          expiresAtRound: cards.completedRounds + 3,
+          expiresAtRound: cards.completedRounds + 6,
           cells: chosen,
         });
       }
@@ -1277,7 +1535,7 @@ export function applyCardEffectById(
     }
 
     case 47: {
-      // Turn Reversal (Instant): 3p reverses turnOrder permanently; 2p swaps clock times
+      // Turn Reversal (Instant)
       if (state.mode === '3p') {
         nextTurnOrder = [nextTurnOrder[0], ...nextTurnOrder.slice(1).reverse()];
       } else if (nextClocks) {
@@ -1292,7 +1550,7 @@ export function applyCardEffectById(
     }
 
     case 49: {
-      // Armor (1 round): 1 random piece per active player gets an invulnerable shield
+      // Armor (2 rounds)
       const armoredIds: string[] = [];
       for (const c of state.activePlayers) {
         const owned = Object.values(nextBoard).filter((p) => p.owner === c);
@@ -1306,7 +1564,7 @@ export function applyCardEffectById(
           cardId: 49,
           activatedBy: playerColor,
           startedAtRound: cards.completedRounds,
-          expiresAtRound: cards.completedRounds + 1,
+          expiresAtRound: cards.completedRounds + 2,
           pieceIds: armoredIds,
         });
       }
@@ -1314,8 +1572,8 @@ export function applyCardEffectById(
     }
 
     case 50: {
-      // Reinforcement (Instant): each active player with < 12 pieces gets 1 man on empty baseline (progress === 0)
-      const sinkholes = extractCardModifiers(state, playerColor).sinkholes;
+      // Reinforcement (Instant)
+      const sinkholes = extractCardModifiers(state, playerColor, now).sinkholes;
       const counts = countPiecesByColor(nextBoard);
       const prefix: Record<PlayerColor, string> = { white: 'w', black: 'b', red: 'r' };
       for (const c of state.activePlayers) {
@@ -1416,7 +1674,7 @@ export function applyResign(
     nextActive.length > 1 &&
     (state.settings.variant === 'giveaway' || state.settings.winCondition === 'last_standing')
   ) {
-    const legal = getLegalMovesForState(draft, state.currentTurn);
+    const legal = getLegalMovesForState(draft, state.currentTurn, now);
     if (legal.length > 0) {
       return { state: draft, events };
     }

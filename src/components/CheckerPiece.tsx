@@ -7,7 +7,6 @@ interface CheckerPieceProps {
   radius: number;
   counterRotateDeg?: number;
   dimmed?: boolean;
-  selected?: boolean;
   camouflage?: boolean;
   frozen?: boolean;
   armored?: boolean;
@@ -57,7 +56,6 @@ export function CheckerPiece({
   radius,
   counterRotateDeg = 0,
   dimmed = false,
-  selected = false,
   camouflage = false,
   frozen = false,
   armored = false,
@@ -90,18 +88,8 @@ export function CheckerPiece({
         cy={0}
         r={r}
         fill={p.fill}
-        stroke={
-          selected
-            ? '#629924'
-            : armored
-            ? '#B5C0CC'
-            : frozen
-            ? '#7DC5E3'
-            : p.rim
-        }
-        strokeWidth={
-          selected || armored || frozen ? strokeRing * 1.8 : strokeThin
-        }
+        stroke={armored ? '#B5C0CC' : frozen ? '#7DC5E3' : p.rim}
+        strokeWidth={armored || frozen ? strokeRing * 1.6 : strokeThin}
       />
 
       {/* Concentric rings */}

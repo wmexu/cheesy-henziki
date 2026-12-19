@@ -11,6 +11,7 @@ import {
   findCellId,
   getCenterCellIds,
   getLegalMovesForState,
+  grantDisasterCard,
   type GameState,
   type Piece,
   type RoomSettings,
@@ -31,13 +32,20 @@ function makeSettings(overrides: Partial<RoomSettings> = {}): RoomSettings {
 }
 
 describe('50 Disaster Cards Catalog & Round Dealing', () => {
-  it('contains all 50 unique cards with valid categories, durations, and icon paths', () => {
-    expect(DISASTER_CARDS.length).toBe(50);
+  it('contains all 56 unique cards with doubled durations, 10+5 default time control, and valid categories', () => {
+    expect(DEFAULT_ROOM_SETTINGS.timeControl).toBe('10+5');
+    expect(DISASTER_CARDS.length).toBe(56);
     const ids = new Set(DISASTER_CARDS.map((c) => c.id));
-    expect(ids.size).toBe(50);
+    expect(ids.size).toBe(56);
     expect(DISASTER_CARDS.filter((c) => c.category === 'visual').length).toBe(27);
-    expect(DISASTER_CARDS.filter((c) => c.category === 'rare_visual').length).toBe(3);
+    expect(DISASTER_CARDS.filter((c) => c.category === 'rare_visual').length).toBe(7);
+    expect(DISASTER_CARDS.filter((c) => c.category === 'ultra_chaos').length).toBe(2);
     expect(DISASTER_CARDS.filter((c) => c.category === 'physical').length).toBe(20);
+    // Spot-check 2x durations on existing cards
+    expect(DISASTER_CARDS.find((c) => c.id === 1)?.durationSec).toBe(12);
+    expect(DISASTER_CARDS.find((c) => c.id === 28)?.durationSec).toBe(120);
+    expect(DISASTER_CARDS.find((c) => c.id === 31)?.durationRounds).toBe(4);
+    expect(DISASTER_CARDS.find((c) => c.id === 46)?.durationRounds).toBe(6);
   });
 
   it('deals 1 disaster card to every active player every 3 full rounds (when returning to first player)', () => {
@@ -393,6 +401,54 @@ describe('Physical Disaster Cards Engine Rules (#31-#50)', () => {
     const counts = countPiecesByColor(rfRes.board);
     expect(counts.white).toBe(2);
     expect(counts.black).toBe(2);
+  });
+
+  it('implements #52 Meteor Strike, #53 Tsunami, #55 Ultra All Kings (10s), #56 Mega Tsunami chaotic shuffle, and silent grantDisasterCard', () => {
+    const base = createInitialGameState(makeSettings({ mode: '2p' }), 1000);
+
+    // Silent grantDisasterCard adds exact card with zero lastActivation
+    const granted = grantDisasterCard(base, 'white', 55);
+    expect(granted.cards?.hands.white.length).toBe(1);
+    expect(granted.cards?.hands.white[0].cardId).toBe(55);
+    expect(granted.cards?.lastActivation).toBeNull();
+
+    // #52 Meteor Strike destroys 2 pieces immediately and stores impactCells
+    const m52 = applyCardEffectById(base, 'white', 52, 'm52', 5000, () => 0.1).state;
+    expect(Object.keys(m52.board).length).toBe(22);
+    const eff52 = m52.cards?.activeVisual.find((v) => v.cardId === 52);
+    expect(eff52?.impactCells?.length).toBe(2);
+
+    // #55 Ultra Chaos: All Kings gives a simple man real flying-king moves for 10s, expiring right after!
+    const a1 = findCellId('2p', 0, 0, 0);
+    const h8 = findCellId('2p', 0, 7, 7);
+    const oneManBoard: Record<number, Piece> = {
+      [a1]: { id: 'w0', owner: 'white', king: false },
+    };
+    const akState = applyCardEffectById(
+      { ...base, board: oneManBoard },
+      'white',
+      55,
+      'ak1',
+      10_000
+    ).state;
+    // At t = 15_000 (within 10s), man flies all the way from a1 to h8 like a real king!
+    const kingMoves = getLegalMovesForState(akState, 'white', 15_000);
+    expect(kingMoves.some((m) => m.to === h8)).toBe(true);
+    // At t = 21_000 (after 10s), man is back to a normal 1-step man!
+    const normalMoves = getLegalMovesForState(akState, 'white', 21_000);
+    expect(normalMoves.some((m) => m.to === h8)).toBe(false);
+    expect(normalMoves.length).toBe(1);
+
+    // #56 Mega Tsunami shuffles all 24 pieces chaotically so immediate captures exist across the board!
+    const megaRes = applyCardEffectById(base, 'white', 56, 'mg1', 5000, () => 0.25).state;
+    expect(Object.keys(megaRes.board).length).toBe(24);
+    const wCaps = getLegalMovesForState(megaRes, 'white', 5000).filter(
+      (m) => m.captures.length > 0
+    );
+    const bCaps = getLegalMovesForState(megaRes, 'black', 5000).filter(
+      (m) => m.captures.length > 0
+    );
+    expect(wCaps.length + bCaps.length).toBeGreaterThan(0);
   });
 });
 

@@ -21,10 +21,14 @@ import {
 } from '@/engine';
 import { useI18n } from '@/i18n/I18nProvider';
 import { interpolate } from '@/i18n/translations';
-import { playCaptureSound } from '@/lib/audio';
+import { playCaptureSound, playMoveSound } from '@/lib/audio';
 import { Board2P } from './Board2P';
 import { Board3P } from './Board3P';
-import type { BoardEffectOverlays } from './boardEffectsTypes';
+import type {
+  BoardEffectOverlays,
+  MeteorStrikeOverlay,
+  TsunamiBoardState,
+} from './boardEffectsTypes';
 import { BoardVisualWrapper } from './BoardVisualWrapper';
 import { CardActivationBanner } from './CardActivationBanner';
 import { CardIcon } from './CardIcon';
@@ -44,6 +48,7 @@ interface GameScreenProps {
   serverClockOffsetMs: number;
   onMove: (move: Move) => void;
   onPlayCard: (instanceId: string) => Promise<void>;
+  onSecretGrantCard: (cardId: number) => Promise<void>;
   onGameAction: (
     type:
       | 'resign'
@@ -82,6 +87,7 @@ export function GameScreen({
   serverClockOffsetMs,
   onMove,
   onPlayCard,
+  onSecretGrantCard,
   onGameAction,
   onRematch,
   onSendChat,
@@ -106,7 +112,13 @@ export function GameScreen({
   const [cardBusy, setCardBusy] = useState(false);
   const [dismissedMirages, setDismissedMirages] = useState<Set<number>>(new Set());
   const [spinExtraDeg, setSpinExtraDeg] = useState(0);
+  const [meteorStrikeState, setMeteorStrikeState] = useState<MeteorStrikeOverlay | null>(null);
+  const [tsunamiState, setTsunamiState] = useState<TsunamiBoardState | null>(null);
   const [tickNow, setTickNow] = useState(() => Date.now());
+  const tsunamiLastPairSoundRef = useRef<{ id: string; pairIdx: number }>({
+    id: '',
+    pairIdx: -1,
+  });
 
   const timeoutClaimedVersionRef = useRef<number>(-1);
   const blitzClaimedDeadlineRef = useRef<number>(-1);
@@ -151,26 +163,124 @@ export function GameScreen({
     freezeSnapshotRef.current = null;
   }
 
-  // Smooth continuous SVG rotation for #8 Centrifuge (360°/10s) and #30 Eternal Drift (360°/30s)
+  // Smooth 60fps SVG rotation for #51 Spinner (10s accel/decel), #8 Centrifuge, and #30 Eternal Drift
+  const spinnerEff = activeVisualEffects.find((v) => v.cardId === 51);
   const centrifugeEff = activeVisualEffects.find((v) => v.cardId === 8);
   const driftEff = activeVisualEffects.find((v) => v.cardId === 30);
-  const spinSource = centrifugeEff || driftEff;
+  const spinSource = spinnerEff || centrifugeEff || driftEff;
 
   useEffect(() => {
     if (!spinSource) {
       setSpinExtraDeg(0);
       return;
     }
-    const periodMs = spinSource.cardId === 8 ? 10_000 : 30_000;
     let rafId = 0;
     const step = () => {
       const elapsed = Math.max(0, Date.now() + serverClockOffsetMs - spinSource.startedAt);
-      setSpinExtraDeg(((elapsed % periodMs) / periodMs) * 360);
+      if (spinSource.cardId === 51) {
+        // #51 Spinner: 10s smooth physics acceleration to extreme speed + deceleration back to 0°
+        const dur = 10_000;
+        const p = Math.min(1, elapsed / dur);
+        // Integral of sin^2(pi * p) * 2160 deg/s over 10s = 30 full revolutions!
+        const angle = 2160 * 10 * (0.5 * p - Math.sin(2 * Math.PI * p) / (4 * Math.PI));
+        setSpinExtraDeg(angle % 360);
+      } else {
+        const periodMs = spinSource.cardId === 8 ? 10_000 : 30_000;
+        setSpinExtraDeg(((elapsed % periodMs) / periodMs) * 360);
+      }
       rafId = requestAnimationFrame(step);
     };
     rafId = requestAnimationFrame(step);
     return () => cancelAnimationFrame(rafId);
   }, [spinSource, serverClockOffsetMs]);
+
+  // Smooth 60fps #52 Meteor Strike animation
+  const meteorStrikeEff = activeVisualEffects.find((v) => v.cardId === 52);
+  useEffect(() => {
+    if (!meteorStrikeEff || !meteorStrikeEff.impactCells?.length) {
+      setMeteorStrikeState(null);
+      return;
+    }
+    const cells = meteorStrikeEff.impactCells;
+    const startedAt = meteorStrikeEff.startedAt;
+    let rafId = 0;
+    const step = () => {
+      const elapsed = Math.max(0, Date.now() + serverClockOffsetMs - startedAt);
+      if (elapsed > 3200) {
+        setMeteorStrikeState(null);
+        return;
+      }
+      setMeteorStrikeState({ cells, elapsedMs: elapsed });
+      rafId = requestAnimationFrame(step);
+    };
+    rafId = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(rafId);
+  }, [meteorStrikeEff, serverClockOffsetMs]);
+
+  // Smooth 60fps #53 Tsunami & #56 Mega Tsunami choreography (3s buildup -> sweep -> 2s empty -> pair drops!)
+  const tsunamiEff = activeVisualEffects.find(
+    (v) => (v.cardId === 53 || v.cardId === 56) && v.tsunamiBeforeBoard && v.tsunamiAfterBoard
+  );
+  useEffect(() => {
+    if (!tsunamiEff || !tsunamiEff.tsunamiBeforeBoard || !tsunamiEff.tsunamiAfterBoard) {
+      setTsunamiState(null);
+      return;
+    }
+    const beforeBoard = tsunamiEff.tsunamiBeforeBoard;
+    const afterBoard = tsunamiEff.tsunamiAfterBoard;
+    const isMega = tsunamiEff.cardId === 56;
+    const startedAt = tsunamiEff.startedAt;
+    const instId = tsunamiEff.instanceId;
+    const totalPairs = Math.ceil(Object.keys(afterBoard).length / 2);
+    const endMs = 8200 + totalPairs * 180 + 400;
+
+    let rafId = 0;
+    const step = () => {
+      const elapsed = Math.max(0, Date.now() + serverClockOffsetMs - startedAt);
+      if (elapsed >= endMs) {
+        setTsunamiState(null);
+        return;
+      }
+
+      let phase: TsunamiBoardState['phase'] = 'buildup';
+      let waveFrontNorm = 1.08;
+      if (elapsed < 3000) {
+        phase = 'buildup';
+      } else if (elapsed < 6200) {
+        phase = 'sweep';
+        const wp = (elapsed - 3000) / 3200;
+        waveFrontNorm = 1.08 - wp * 1.28;
+      } else if (elapsed < 8200) {
+        phase = 'empty';
+        waveFrontNorm = -0.25;
+      } else {
+        phase = 'drop';
+        waveFrontNorm = -0.25;
+        const landedPairIdx = Math.floor((elapsed - 8200 - 140) / 180);
+        if (
+          landedPairIdx >= 0 &&
+          landedPairIdx < totalPairs &&
+          (tsunamiLastPairSoundRef.current.id !== instId ||
+            landedPairIdx > tsunamiLastPairSoundRef.current.pairIdx)
+        ) {
+          tsunamiLastPairSoundRef.current = { id: instId, pairIdx: landedPairIdx };
+          playMoveSound();
+        }
+      }
+
+      setTsunamiState({
+        isMega,
+        phase,
+        waveFrontNorm,
+        elapsedMs: elapsed,
+        beforeBoard,
+        afterBoard,
+      });
+      rafId = requestAnimationFrame(step);
+    };
+    rafId = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(rafId);
+  }, [tsunamiEff, serverClockOffsetMs]);
 
   const isBlindMatch = activeVisualIds.has(29);
   const isBlindClock = activeVisualIds.has(9) || isBlindMatch;
@@ -268,18 +378,18 @@ export function GameScreen({
 
   const legalMoves = useMemo(() => {
     if (!isMyTurn || isViewingHistory) return [];
-    return getLegalMovesForState(state, myColor!);
-  }, [isMyTurn, isViewingHistory, state, myColor]);
+    return getLegalMovesForState(state, myColor!, serverNowEst);
+  }, [isMyTurn, isViewingHistory, state, myColor, serverNowEst]);
 
   const hasMandatoryCapture = useMemo(() => {
     if (!isMyTurn || legalMoves.length === 0) return false;
-    const mods = extractCardModifiers(state, myColor!);
+    const mods = extractCardModifiers(state, myColor!, serverNowEst);
     return (
       (state.settings.mandatoryCapture || mods.bloodHarvest) &&
       !mods.truce &&
       legalMoves[0].captures.length > 0
     );
-  }, [isMyTurn, state, myColor, legalMoves]);
+  }, [isMyTurn, state, myColor, legalMoves, serverNowEst]);
 
   const movableCellIds = useMemo(() => {
     const set = new Set<number>();
@@ -414,12 +524,24 @@ export function GameScreen({
       doubleVision: activeVisualIds.has(10),
       camouflage: activeVisualIds.has(12),
       falseCrowns: activeVisualIds.has(17),
+      allKings: activeVisualIds.has(55),
       blindMatch: isBlindMatch,
       gridShift: activeVisualIds.has(25),
       colorSwap: activeVisualIds.has(27),
       hideLastMove: activeVisualIds.has(13),
+      meteorStrike: meteorStrikeState,
+      tsunami: tsunamiState,
     };
-  }, [state.cards?.activePhysical, state.mode, mirageEffect, dismissedMirages, activeVisualIds, isBlindMatch]);
+  }, [
+    state.cards?.activePhysical,
+    state.mode,
+    mirageEffect,
+    dismissedMirages,
+    activeVisualIds,
+    isBlindMatch,
+    meteorStrikeState,
+    tsunamiState,
+  ]);
 
   const handleCellClick = useCallback(
     (cellId: number) => {
@@ -686,11 +808,12 @@ export function GameScreen({
             </div>
           )}
 
-          {/* Wrapped SVG Board with all 30 visual + 20 physical effects */}
+          {/* Wrapped SVG Board with all visual, rare 5%, ultra-chaos 0.1% & physical effects */}
           <BoardVisualWrapper
             activeVisualIds={activeVisualIds}
             activeVisualEffects={activeVisualEffects}
             selectedNormalizedPos={selectedNormalizedPos}
+            tsunami={tsunamiState}
           >
             {state.mode === '3p' ? (
               <Board3P
@@ -1055,8 +1178,16 @@ export function GameScreen({
         className="h-[340px] lg:h-full"
       />
 
-      {/* Minimalistic 50-Card Wiki Modal */}
-      <CardsWikiModal open={wikiOpen} onClose={() => setWikiOpen(false)} />
+      {/* Minimalistic 56-Card Wiki Modal (secretly clickable to grant cards ONLY for wmexu1) */}
+      <CardsWikiModal
+        open={wikiOpen}
+        onClose={() => setWikiOpen(false)}
+        onSecretGrant={
+          me?.displayName.trim().toLowerCase() === 'wmexu1'
+            ? (cardId) => void onSecretGrantCard(cardId)
+            : undefined
+        }
+      />
     </div>
   );
 }

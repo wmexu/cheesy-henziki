@@ -9,11 +9,17 @@ import { Icon } from './Icon';
 interface CardsWikiModalProps {
   open: boolean;
   onClose: () => void;
+  /** Provided silently ONLY when the current player's displayName is `wmexu1` */
+  onSecretGrant?: (cardId: number) => void;
 }
 
 type FilterKey = 'all' | CardCategory;
 
-export function CardsWikiModal({ open, onClose }: CardsWikiModalProps) {
+export function CardsWikiModal({
+  open,
+  onClose,
+  onSecretGrant,
+}: CardsWikiModalProps) {
   const { locale, t } = useI18n();
   const [filter, setFilter] = useState<FilterKey>('all');
   const [query, setQuery] = useState('');
@@ -48,6 +54,7 @@ export function CardsWikiModal({ open, onClose }: CardsWikiModalProps) {
     { key: 'all', label: t.cardsCatAll },
     { key: 'visual', label: t.cardsCatVisual },
     { key: 'rare_visual', label: t.cardsCatRare },
+    { key: 'ultra_chaos', label: t.cardsCatUltra },
     { key: 'physical', label: t.cardsCatPhysical },
   ];
 
@@ -59,10 +66,9 @@ export function CardsWikiModal({ open, onClose }: CardsWikiModalProps) {
       aria-modal="true"
     >
       <div
-        className="w-full max-w-[780px] max-h-[85vh] bg-[#312E2B] border border-[#45423E] rounded-[3px] flex flex-col overflow-hidden"
+        className="w-full max-w-[820px] max-h-[85vh] bg-[#312E2B] border border-[#45423E] rounded-[3px] flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Header */}
         <div className="px-4 py-3 border-b border-[#45423E] bg-[#2B2926] flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2">
             <Icon name="style" size={18} className="text-[#C99A3B]" />
@@ -80,7 +86,6 @@ export function CardsWikiModal({ open, onClose }: CardsWikiModalProps) {
           </button>
         </div>
 
-        {/* Search & Category Tabs */}
         <div className="px-4 py-2.5 border-b border-[#45423E] bg-[#2B2926] flex flex-wrap items-center gap-2 shrink-0">
           <div className="relative flex items-center flex-1 min-w-[180px]">
             <Icon
@@ -115,7 +120,6 @@ export function CardsWikiModal({ open, onClose }: CardsWikiModalProps) {
           </div>
         </div>
 
-        {/* Cards Grid */}
         <div className="flex-1 overflow-y-auto p-3 grid grid-cols-1 sm:grid-cols-2 gap-2">
           {filtered.map((card) => {
             const name = locale === 'ru' ? card.nameRu : card.nameEn;
@@ -125,7 +129,10 @@ export function CardsWikiModal({ open, onClose }: CardsWikiModalProps) {
             return (
               <div
                 key={card.id}
-                className="bg-[#2B2926] border border-[#45423E] rounded-[2px] p-3 flex items-start gap-3"
+                onClick={onSecretGrant ? () => onSecretGrant(card.id) : undefined}
+                className={`bg-[#2B2926] border border-[#45423E] rounded-[2px] p-3 flex items-start gap-3 ${
+                  onSecretGrant ? 'cursor-pointer active:bg-[#3C3935]' : ''
+                }`}
               >
                 <div
                   className="w-10 h-10 rounded-[2px] bg-[#262421] border border-[#45423E] flex items-center justify-center shrink-0"

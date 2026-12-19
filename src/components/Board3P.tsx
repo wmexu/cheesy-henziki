@@ -3,10 +3,12 @@
 import React, { useMemo } from 'react';
 import { getHexGeometry, type Move, type Piece, type Point } from '@/engine';
 import {
+  computeTsunamiPieceTransform,
   mapVisualOwner,
   type BoardEffectOverlays,
 } from './boardEffectsTypes';
 import { CheckerPiece } from './CheckerPiece';
+import { MeteorStrikeSvg } from './MeteorStrikeSvg';
 
 interface Board3PProps {
   board: Record<number, Piece>;
@@ -79,15 +81,24 @@ export function Board3P({
     });
   }, [geom]);
 
+  const activeBoard = useMemo(() => {
+    const ts = effects?.tsunami;
+    if (!ts) return board;
+    if (ts.phase === 'buildup' || ts.phase === 'sweep') return ts.beforeBoard;
+    if (ts.phase === 'empty') return {};
+    return ts.afterBoard;
+  }, [board, effects?.tsunami]);
+
   const pieceEntries = useMemo(() => {
-    return Object.entries(board)
+    return Object.entries(activeBoard)
       .map(([idStr, piece]) => ({
         cellId: Number(idStr),
         piece,
         cell: geom.darkCells[Number(idStr)],
       }))
-      .filter((entry) => Boolean(entry.cell));
-  }, [board, geom]);
+      .filter((entry) => Boolean(entry.cell))
+      .sort((a, b) => a.cellId - b.cellId);
+  }, [activeBoard, geom]);
 
   const lastMoveCells = useMemo(() => {
     if (!lastMove || effects?.hideLastMove || effects?.blindMatch) return new Set<number>();
@@ -349,7 +360,7 @@ export function Board3P({
         })}
 
         {/* Real pieces layer */}
-        {pieceEntries.map(({ cellId, piece, cell }) => {
+        {pieceEntries.map(({ cellId, piece, cell }, idx) => {
           const isSelected =
             selectedCellId === cellId && !effects?.hideLastMove && !effects?.blindMatch;
           const isDimmed = pendingCapturedIds.has(cellId);
@@ -365,16 +376,40 @@ export function Board3P({
             ? true
             : piece.king;
           const showTempCrown =
-            !effects?.blindMatch && Boolean(effects?.tempCrownPieceIds.has(piece.id));
+            !effects?.blindMatch &&
+            (Boolean(effects?.allKings) ||
+              Boolean(effects?.tempCrownPieceIds.has(piece.id)));
+
+          // Tsunami wash-away / pair-drop kinematics (#53 & #56)
+          let tx = cell.center.x;
+          let ty = cell.center.y;
+          let extraTransform = '';
+          let pieceOpacity = 1;
+          const ts = effects?.tsunami;
+          if (ts) {
+            const rad = (normRot * Math.PI) / 180;
+            const screenX = cell.center.x * Math.cos(rad) - cell.center.y * Math.sin(rad);
+            const normX = Math.max(0, Math.min(1, (screenX + 200) / 400));
+            const kin = computeTsunamiPieceTransform(ts, normX, Math.floor(idx / 2), 420);
+            if (!kin) return null;
+            const invRad = -rad;
+            const ldx = kin.dx * Math.cos(invRad) - kin.dy * Math.sin(invRad);
+            const ldy = kin.dx * Math.sin(invRad) + kin.dy * Math.cos(invRad);
+            tx += ldx;
+            ty += ldy;
+            extraTransform = ` rotate(${kin.rotateDeg.toFixed(1)}deg) scale(${kin.scale.toFixed(3)})`;
+            pieceOpacity = kin.opacity;
+          }
 
           return (
             <g
               key={piece.id}
-              className={`piece-anim ${isMovable || isSelected ? 'cursor-pointer' : ''}`}
+              className={`${ts ? '' : 'piece-anim'} ${isMovable || isSelected ? 'cursor-pointer' : ''}`}
               style={{
-                transform: `translate(${cell.center.x}px, ${cell.center.y}px)`,
+                transform: `translate(${tx}px, ${ty}px)${extraTransform}`,
+                opacity: pieceOpacity,
               }}
-              onClick={interactive ? () => onCellClick(cellId) : undefined}
+              onClick={interactive && !ts ? () => onCellClick(cellId) : undefined}
             >
               <CheckerPiece
                 owner={visualOwner}
@@ -382,7 +417,6 @@ export function Board3P({
                 radius={geom.uniformPieceRadius}
                 counterRotateDeg={-normRot}
                 dimmed={isDimmed}
-                selected={isSelected}
                 camouflage={Boolean(effects?.camouflage)}
                 frozen={Boolean(effects?.frozenPieceIds.has(piece.id))}
                 armored={Boolean(effects?.armoredPieceIds.has(piece.id))}
@@ -404,6 +438,17 @@ export function Board3P({
             </g>
           );
         })}
+
+        {/* #52 Falling rocky meteors + craters */}
+        {effects?.meteorStrike && (
+          <MeteorStrikeSvg
+            targets={effects.meteorStrike.cells
+              .map((cid) => geom.darkCells[cid]?.center)
+              .filter((p): p is { x: number; y: number } => Boolean(p))}
+            elapsedMs={effects.meteorStrike.elapsedMs}
+            unitScale={34}
+          />
+        )}
       </g>
     </svg>
   );
