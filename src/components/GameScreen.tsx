@@ -633,21 +633,21 @@ export function GameScreen({
   };
 
   return (
-    <div className="w-full min-h-[calc(100vh-44px)] lg:h-[calc(100vh-44px)] lg:overflow-hidden grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_212px_280px] gap-3 p-3 bg-[#262421]">
-      {/* Left / Center Zone: Board + floating music + card banners + UNO hand + controls */}
-      <div className="relative flex flex-col items-center justify-between min-h-0 gap-2 overflow-hidden rounded-[2px] lg:-my-3 lg:-ml-3 lg:py-3 lg:pl-3 lg:pr-2">
-        {/* Living green edge vignette strictly inside the game section on your turn */}
-        <div
-          aria-hidden="true"
-          className={`pointer-events-none absolute inset-0 z-10 transition-opacity duration-300 ${
-            isMyTurn && !state.finished && !isViewingHistory
-              ? 'opacity-100'
-              : 'opacity-0'
-          }`}
-        >
-          <div className="absolute inset-0 turn-vignette" />
-        </div>
+    <div className="relative w-full min-h-[calc(100vh-44px)] lg:h-[calc(100vh-44px)] lg:overflow-hidden grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_212px_280px] gap-3 p-3 bg-[#262421]">
+      {/* Subtle breathing green edge vignette across the entire area except navbar & right chat */}
+      <div
+        aria-hidden="true"
+        className={`pointer-events-none absolute top-0 left-0 bottom-0 right-0 lg:right-[292px] z-10 transition-opacity duration-300 ${
+          isMyTurn && !state.finished && !isViewingHistory
+            ? 'opacity-100'
+            : 'opacity-0'
+        }`}
+      >
+        <div className="absolute inset-0 turn-vignette" />
+      </div>
 
+      {/* Left / Center Zone: Board + floating music + card banners + UNO hand + controls */}
+      <div className="relative flex flex-col items-center justify-between min-h-0 gap-2">
         {/* Board play zone */}
         <div className="flex-1 w-full min-h-[320px] lg:min-h-0 flex items-center justify-center relative">
           {/* Synchronized Background Music (Infinitode 2 tracks 4-48) */}
