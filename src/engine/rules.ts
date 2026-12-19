@@ -2,22 +2,129 @@ import {
   continueStraight,
   getBoardGraph,
   getCellProgress,
+  getCenterCellIds,
   isPromotionCell,
   type BoardGraph,
 } from './boardGraph';
 import type {
   GameMode,
+  GameState,
   Move,
   Piece,
   PlayerColor,
   RoomSettings,
 } from './types';
 
+export interface CardRuleModifiers {
+  sinkholes: Set<number>;
+  frozenPieceIds: Set<string>;
+  armoredPieceIds: Set<string>;
+  tempCrownPieceIds: Set<string>;
+  centerCells: Set<number>;
+  blackIce: boolean;
+  truce: boolean;
+  bloodHarvest: boolean;
+  demotion: boolean;
+  centerVortex: boolean;
+  quarantine: boolean;
+  headwind: boolean;
+}
+
+export function createEmptyModifiers(): CardRuleModifiers {
+  return {
+    sinkholes: new Set(),
+    frozenPieceIds: new Set(),
+    armoredPieceIds: new Set(),
+    tempCrownPieceIds: new Set(),
+    centerCells: new Set(),
+    blackIce: false,
+    truce: false,
+    bloodHarvest: false,
+    demotion: false,
+    centerVortex: false,
+    quarantine: false,
+    headwind: false,
+  };
+}
+
+export function extractCardModifiers(
+  state: GameState,
+  moverColor: PlayerColor
+): CardRuleModifiers {
+  const mods = createEmptyModifiers();
+  const activePhysical = state.cards?.activePhysical ?? [];
+  if (activePhysical.length === 0) return mods;
+
+  let needCenter = false;
+  for (const eff of activePhysical) {
+    switch (eff.cardId) {
+      case 31:
+        for (const c of eff.cells ?? []) mods.sinkholes.add(c);
+        break;
+      case 33:
+        for (const pid of eff.pieceIds ?? []) mods.frozenPieceIds.add(pid);
+        break;
+      case 34:
+        mods.blackIce = true;
+        break;
+      case 35:
+        mods.truce = true;
+        break;
+      case 36:
+        mods.bloodHarvest = true;
+        break;
+      case 37:
+        mods.demotion = true;
+        break;
+      case 38:
+        if (!eff.remainingPlayers || eff.remainingPlayers.includes(moverColor)) {
+          for (const pid of eff.pieceIds ?? []) mods.tempCrownPieceIds.add(pid);
+        }
+        break;
+      case 40:
+        mods.centerVortex = true;
+        needCenter = true;
+        break;
+      case 41:
+        mods.quarantine = true;
+        needCenter = true;
+        break;
+      case 42:
+        mods.headwind = true;
+        break;
+      case 49:
+        for (const pid of eff.pieceIds ?? []) mods.armoredPieceIds.add(pid);
+        break;
+    }
+  }
+
+  if (needCenter) {
+    for (const cid of getCenterCellIds(state.mode)) {
+      mods.centerCells.add(cid);
+    }
+  }
+
+  return mods;
+}
+
+function isBlockedForEntry(
+  mods: CardRuleModifiers,
+  cellId: number,
+  startedInCenter: boolean
+): boolean {
+  if (mods.sinkholes.has(cellId)) return true;
+  if (mods.quarantine && !startedInCenter && mods.centerCells.has(cellId)) return true;
+  return false;
+}
+
 function isCellEmptyDuringCapture(
   board: Record<number, Piece>,
   vacatedStart: number,
-  cellId: number
+  cellId: number,
+  mods: CardRuleModifiers,
+  startedInCenter: boolean
 ): boolean {
+  if (isBlockedForEntry(mods, cellId, startedInCenter)) return false;
   if (cellId === vacatedStart) {
     return true;
   }
@@ -28,27 +135,27 @@ function isCapturableTarget(
   board: Record<number, Piece>,
   capturedSet: Set<number>,
   moverColor: PlayerColor,
-  cellId: number
+  cellId: number,
+  mods: CardRuleModifiers,
+  startedInCenter: boolean
 ): boolean {
+  if (isBlockedForEntry(mods, cellId, startedInCenter)) return false;
   const piece = board[cellId];
   if (!piece) return false;
   if (piece.owner === moverColor) return false;
   if (capturedSet.has(cellId)) return false;
+  if (mods.armoredPieceIds.has(piece.id)) return false;
   return true;
 }
 
-/**
- * Collects all unobstructed landing squares along straight diagonal continuations
- * beyond `enemyCell` (which was entered via `enemyEntryCorner`).
- * Handles center-rosette O branching automatically and respects Turkish strike
- * (already-captured pieces remain as blocking obstacles).
- */
 function collectFlyingLandings(
   graph: BoardGraph,
   board: Record<number, Piece>,
   vacatedStart: number,
   enemyCell: number,
-  enemyEntryCorner: number
+  enemyEntryCorner: number,
+  mods: CardRuleModifiers,
+  startedInCenter: boolean
 ): number[] {
   const landings: number[] = [];
   const visited = new Set<number>([enemyCell]);
@@ -59,7 +166,7 @@ function collectFlyingLandings(
     if (visited.has(step.cellId)) continue;
     visited.add(step.cellId);
 
-    if (!isCellEmptyDuringCapture(board, vacatedStart, step.cellId)) {
+    if (!isCellEmptyDuringCapture(board, vacatedStart, step.cellId, mods, startedInCenter)) {
       continue;
     }
 
@@ -74,17 +181,6 @@ function collectFlyingLandings(
   return landings;
 }
 
-/**
- * Recursive capture chain generator for a single piece.
- *
- * Implements:
- * - Russian & Giveaway: men capture forward & backward; flying kings; mid-capture promotion
- *   immediately switches to flying-king capture rules; flying kings MUST land on a square
- *   from which further capture is possible if any such square exists beyond the captured piece.
- * - English: men capture forward only; single-step kings; promotion immediately ends the chain.
- * - Turkish strike (all variants): captured pieces stay on the board as non-jumpable,
- *   non-fly-throughable obstacles until the entire capture chain finishes.
- */
 function findCaptureChains(
   graph: BoardGraph,
   board: Record<number, Piece>,
@@ -96,13 +192,15 @@ function findCaptureChains(
   promoted: boolean,
   path: number[],
   captures: number[],
-  capturedSet: Set<number>
+  capturedSet: Set<number>,
+  mods: CardRuleModifiers,
+  startedInCenter: boolean
 ): Move[] {
   const isEnglish = settings.variant === 'english';
+  const forwardOnlyManCapture = isEnglish && !mods.bloodHarvest;
   const results: Move[] = [];
 
   if (!isKing) {
-    // Simple man captures (1-step jump over adjacent enemy to immediate continuation square)
     const fromCellObj = graph.cells[currentCell];
     const fromProg = getCellProgress(graph.mode, moverColor, fromCellObj);
 
@@ -110,23 +208,34 @@ function findCaptureChains(
       const adjList = graph.neighborsByCorner[currentCell][corner];
       for (const adj of adjList) {
         const enemyId = adj.cellId;
-        if (!isCapturableTarget(board, capturedSet, moverColor, enemyId)) {
+        if (
+          !isCapturableTarget(
+            board,
+            capturedSet,
+            moverColor,
+            enemyId,
+            mods,
+            startedInCenter
+          )
+        ) {
           continue;
         }
 
         const enemyProg = getCellProgress(graph.mode, moverColor, graph.cells[enemyId]);
-        if (isEnglish && enemyProg !== fromProg + 1) {
+        if (forwardOnlyManCapture && enemyProg !== fromProg + 1) {
           continue;
         }
 
         const continuations = continueStraight(graph, enemyId, adj.entryCorner);
         for (const landing of continuations) {
           const landId = landing.cellId;
-          if (!isCellEmptyDuringCapture(board, startCell, landId)) {
+          if (
+            !isCellEmptyDuringCapture(board, startCell, landId, mods, startedInCenter)
+          ) {
             continue;
           }
 
-          if (isEnglish) {
+          if (forwardOnlyManCapture) {
             const landProg = getCellProgress(graph.mode, moverColor, graph.cells[landId]);
             if (landProg !== enemyProg + 1) {
               continue;
@@ -134,14 +243,13 @@ function findCaptureChains(
           }
 
           const hitsPromotion = isPromotionCell(graph.mode, moverColor, graph.cells[landId]);
-          const nextKing = hitsPromotion ? true : false;
+          const nextKing = hitsPromotion && !mods.demotion ? true : false;
           const nextPromoted = promoted || hitsPromotion;
 
           const nextPath = [...path, landId];
           const nextCaptures = [...captures, enemyId];
 
           if (hitsPromotion && isEnglish) {
-            // In English checkers, promotion immediately ends the capture turn
             results.push({
               from: startCell,
               to: landId,
@@ -164,7 +272,9 @@ function findCaptureChains(
             nextPromoted,
             nextPath,
             nextCaptures,
-            capturedSet
+            capturedSet,
+            mods,
+            startedInCenter
           );
           capturedSet.delete(enemyId);
 
@@ -183,19 +293,29 @@ function findCaptureChains(
       }
     }
   } else if (isEnglish) {
-    // English king: 1-step capture in any diagonal direction
     for (let corner = 0; corner < 4; corner++) {
       const adjList = graph.neighborsByCorner[currentCell][corner];
       for (const adj of adjList) {
         const enemyId = adj.cellId;
-        if (!isCapturableTarget(board, capturedSet, moverColor, enemyId)) {
+        if (
+          !isCapturableTarget(
+            board,
+            capturedSet,
+            moverColor,
+            enemyId,
+            mods,
+            startedInCenter
+          )
+        ) {
           continue;
         }
 
         const continuations = continueStraight(graph, enemyId, adj.entryCorner);
         for (const landing of continuations) {
           const landId = landing.cellId;
-          if (!isCellEmptyDuringCapture(board, startCell, landId)) {
+          if (
+            !isCellEmptyDuringCapture(board, startCell, landId, mods, startedInCenter)
+          ) {
             continue;
           }
 
@@ -214,7 +334,9 @@ function findCaptureChains(
             promoted,
             nextPath,
             nextCaptures,
-            capturedSet
+            capturedSet,
+            mods,
+            startedInCenter
           );
           capturedSet.delete(enemyId);
 
@@ -233,12 +355,6 @@ function findCaptureChains(
       }
     }
   } else {
-    // Russian / Giveaway flying king:
-    // Slide along every outgoing straight ray (branching at center rosette O).
-    // For each distinct reachable enemy encountered first on a ray branch:
-    //   collect all unobstructed landing squares beyond that enemy.
-    //   Mandatory Russian continuation rule: if AT LEAST ONE landing square beyond
-    //   this enemy allows further capture, ONLY landings with further captures are legal!
     const processedTargets = new Set<string>();
 
     for (let corner = 0; corner < 4; corner++) {
@@ -251,8 +367,13 @@ function findCaptureChains(
         if (visitedApproach.has(step.cellId)) continue;
         visitedApproach.add(step.cellId);
 
-        if (isCellEmptyDuringCapture(board, startCell, step.cellId)) {
-          // Keep flying along this straight ray
+        if (isBlockedForEntry(mods, step.cellId, startedInCenter)) {
+          continue;
+        }
+
+        if (
+          isCellEmptyDuringCapture(board, startCell, step.cellId, mods, startedInCenter)
+        ) {
           const nextSteps = continueStraight(graph, step.cellId, step.entryCorner);
           for (const ns of nextSteps) {
             approachStack.push(ns);
@@ -260,8 +381,16 @@ function findCaptureChains(
           continue;
         }
 
-        // Hit an occupied cell (either enemy, friendly, or already-captured Turkish obstacle)
-        if (!isCapturableTarget(board, capturedSet, moverColor, step.cellId)) {
+        if (
+          !isCapturableTarget(
+            board,
+            capturedSet,
+            moverColor,
+            step.cellId,
+            mods,
+            startedInCenter
+          )
+        ) {
           continue;
         }
 
@@ -274,7 +403,9 @@ function findCaptureChains(
           board,
           startCell,
           step.cellId,
-          step.entryCorner
+          step.entryCorner,
+          mods,
+          startedInCenter
         );
         if (landings.length === 0) continue;
 
@@ -297,7 +428,9 @@ function findCaptureChains(
             promoted,
             nextPath,
             nextCaptures,
-            capturedSet
+            capturedSet,
+            mods,
+            startedInCenter
           );
 
           if (deeper.length > 0) {
@@ -314,8 +447,6 @@ function findCaptureChains(
         }
         capturedSet.delete(step.cellId);
 
-        // Russian draughts flying king rule: if any landing square behind this piece
-        // permits further capture, the king MUST choose a continuing landing square.
         if (continuedChains.length > 0) {
           results.push(...continuedChains);
         } else {
@@ -328,28 +459,84 @@ function findCaptureChains(
   return results;
 }
 
-/**
- * Generates all quiet (non-capturing) moves for a single piece.
- */
 function findQuietMovesForPiece(
   graph: BoardGraph,
   board: Record<number, Piece>,
   settings: RoomSettings,
   moverColor: PlayerColor,
   fromId: number,
-  piece: Piece
+  effectiveKing: boolean,
+  mods: CardRuleModifiers,
+  manDirectionDelta: 1 | -1
 ): Move[] {
+  const startedInCenter = mods.centerCells.has(fromId);
+  // Card #40 Center Vortex: cannot leave center cells via quiet moves!
+  if (mods.centerVortex && startedInCenter) {
+    return [];
+  }
+
   const moves: Move[] = [];
   const isEnglish = settings.variant === 'english';
 
-  if (!piece.king) {
+  if (!effectiveKing) {
     const fromProg = getCellProgress(graph.mode, moverColor, graph.cells[fromId]);
+
     for (let corner = 0; corner < 4; corner++) {
       for (const adj of graph.neighborsByCorner[fromId][corner]) {
+        if (isBlockedForEntry(mods, adj.cellId, startedInCenter)) continue;
         if (board[adj.cellId] !== undefined) continue;
+
         const toProg = getCellProgress(graph.mode, moverColor, graph.cells[adj.cellId]);
-        if (toProg === fromProg + 1) {
-          const promoted = isPromotionCell(graph.mode, moverColor, graph.cells[adj.cellId]);
+        if (toProg !== fromProg + manDirectionDelta) continue;
+
+        // Card #34 Black Ice: simple men slide straight along the diagonal until stopped!
+        if (mods.blackIce && manDirectionDelta === 1) {
+          const slideEndpoints: number[] = [];
+          const stack: Array<{ cellId: number; entryCorner: number; prog: number }> = [
+            { cellId: adj.cellId, entryCorner: adj.entryCorner, prog: toProg },
+          ];
+          const visited = new Set<number>([fromId]);
+
+          while (stack.length > 0) {
+            const cur = stack.pop()!;
+            if (visited.has(cur.cellId)) continue;
+            visited.add(cur.cellId);
+
+            const nextSteps = continueStraight(graph, cur.cellId, cur.entryCorner).filter(
+              (ns) =>
+                !isBlockedForEntry(mods, ns.cellId, startedInCenter) &&
+                board[ns.cellId] === undefined &&
+                getCellProgress(graph.mode, moverColor, graph.cells[ns.cellId]) ===
+                  cur.prog + 1
+            );
+
+            if (nextSteps.length === 0) {
+              slideEndpoints.push(cur.cellId);
+            } else {
+              for (const ns of nextSteps) {
+                stack.push({
+                  cellId: ns.cellId,
+                  entryCorner: ns.entryCorner,
+                  prog: cur.prog + 1,
+                });
+              }
+            }
+          }
+
+          for (const dest of slideEndpoints) {
+            const promoted = isPromotionCell(graph.mode, moverColor, graph.cells[dest]);
+            moves.push({
+              from: fromId,
+              to: dest,
+              path: [fromId, dest],
+              captures: [],
+              promoted,
+            });
+          }
+        } else {
+          const promoted =
+            manDirectionDelta === 1 &&
+            isPromotionCell(graph.mode, moverColor, graph.cells[adj.cellId]);
           moves.push({
             from: fromId,
             to: adj.cellId,
@@ -361,9 +548,9 @@ function findQuietMovesForPiece(
       }
     }
   } else if (isEnglish) {
-    // English king: 1 diagonal step in any direction
     for (let corner = 0; corner < 4; corner++) {
       for (const adj of graph.neighborsByCorner[fromId][corner]) {
+        if (isBlockedForEntry(mods, adj.cellId, startedInCenter)) continue;
         if (board[adj.cellId] !== undefined) continue;
         moves.push({
           from: fromId,
@@ -375,7 +562,6 @@ function findQuietMovesForPiece(
       }
     }
   } else {
-    // Flying king: any number of empty squares along each outgoing straight ray
     const seenDestinations = new Set<number>();
     for (let corner = 0; corner < 4; corner++) {
       const stack = [...graph.neighborsByCorner[fromId][corner]];
@@ -386,6 +572,7 @@ function findQuietMovesForPiece(
         if (visited.has(step.cellId)) continue;
         visited.add(step.cellId);
 
+        if (isBlockedForEntry(mods, step.cellId, startedInCenter)) continue;
         if (board[step.cellId] !== undefined) continue;
 
         if (!seenDestinations.has(step.cellId)) {
@@ -410,50 +597,59 @@ function findQuietMovesForPiece(
   return moves;
 }
 
-/**
- * Generates all legal moves for `color` under `settings`.
- * Respects mandatoryCapture and majorityRule ('any' | 'max').
- */
 export function getLegalMoves(
   mode: GameMode,
   board: Record<number, Piece>,
   color: PlayerColor,
-  settings: RoomSettings
+  settings: RoomSettings,
+  modifiers?: CardRuleModifiers
 ): Move[] {
+  const mods = modifiers ?? createEmptyModifiers();
   const graph = getBoardGraph(mode);
   const allCaptures: Move[] = [];
-  const allQuiet: Move[] = [];
 
   const occupiedIds = Object.keys(board)
     .map(Number)
     .sort((a, b) => a - b);
 
-  for (const cellId of occupiedIds) {
-    const piece = board[cellId];
-    if (!piece || piece.owner !== color) continue;
+  // Captures (skipped completely during #35 Truce)
+  if (!mods.truce) {
+    for (const cellId of occupiedIds) {
+      const piece = board[cellId];
+      if (!piece || piece.owner !== color) continue;
+      if (mods.frozenPieceIds.has(piece.id)) continue;
 
-    const capturedSet = new Set<number>();
-    const chains = findCaptureChains(
-      graph,
-      board,
-      settings,
-      color,
-      cellId,
-      cellId,
-      piece.king,
-      false,
-      [cellId],
-      [],
-      capturedSet
-    );
-    allCaptures.push(...chains);
+      const effectiveKing = mods.demotion
+        ? false
+        : piece.king || mods.tempCrownPieceIds.has(piece.id);
+      const startedInCenter = mods.centerCells.has(cellId);
+
+      const capturedSet = new Set<number>();
+      const chains = findCaptureChains(
+        graph,
+        board,
+        settings,
+        color,
+        cellId,
+        cellId,
+        effectiveKing,
+        false,
+        [cellId],
+        [],
+        capturedSet,
+        mods,
+        startedInCenter
+      );
+      allCaptures.push(...chains);
+    }
   }
 
-  // Deduplicate capture moves with identical path & captures
   const uniqueCaptures = deduplicateMoves(allCaptures);
+  const effectiveMandatory = settings.mandatoryCapture || mods.bloodHarvest;
+  const effectiveMajority = mods.bloodHarvest ? 'max' : settings.majorityRule;
 
-  if (uniqueCaptures.length > 0 && settings.mandatoryCapture) {
-    if (settings.majorityRule === 'max') {
+  if (uniqueCaptures.length > 0 && effectiveMandatory) {
+    if (effectiveMajority === 'max') {
       let maxLen = 0;
       for (const m of uniqueCaptures) {
         if (m.captures.length > maxLen) maxLen = m.captures.length;
@@ -463,18 +659,47 @@ export function getLegalMoves(
     return uniqueCaptures;
   }
 
-  for (const cellId of occupiedIds) {
-    const piece = board[cellId];
-    if (!piece || piece.owner !== color) continue;
-    allQuiet.push(...findQuietMovesForPiece(graph, board, settings, color, cellId, piece));
+  const collectQuiet = (manDir: 1 | -1): Move[] => {
+    const quiet: Move[] = [];
+    for (const cellId of occupiedIds) {
+      const piece = board[cellId];
+      if (!piece || piece.owner !== color) continue;
+      if (mods.frozenPieceIds.has(piece.id)) continue;
+
+      const effectiveKing = mods.demotion
+        ? false
+        : piece.king || mods.tempCrownPieceIds.has(piece.id);
+      quiet.push(
+        ...findQuietMovesForPiece(
+          graph,
+          board,
+          settings,
+          color,
+          cellId,
+          effectiveKing,
+          mods,
+          manDir
+        )
+      );
+    }
+    return deduplicateMoves(quiet);
+  };
+
+  // Card #42 Headwind: men step backward (-1); if no moves exist, fall back to normal forward (+1)
+  let uniqueQuiet = collectQuiet(mods.headwind ? -1 : 1);
+  if (mods.headwind && uniqueQuiet.length === 0 && uniqueCaptures.length === 0) {
+    uniqueQuiet = collectQuiet(1);
   }
 
-  const uniqueQuiet = deduplicateMoves(allQuiet);
   if (uniqueCaptures.length > 0) {
-    // mandatoryCapture is false -> both captures and quiet moves are legal
     return [...uniqueCaptures, ...uniqueQuiet];
   }
   return uniqueQuiet;
+}
+
+export function getLegalMovesForState(state: GameState, color: PlayerColor): Move[] {
+  const mods = extractCardModifiers(state, color);
+  return getLegalMoves(state.mode, state.board, color, state.settings, mods);
 }
 
 function deduplicateMoves(moves: Move[]): Move[] {

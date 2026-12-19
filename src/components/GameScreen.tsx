@@ -4,8 +4,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link';
 import {
   countPiecesByColor,
+  extractCardModifiers,
   getBoardGraph,
-  getLegalMoves,
+  getCenterCellIds,
+  getDisasterCardDef,
+  getLegalMovesForState,
   isPromotionCell,
   type ChatMessage,
   type GameEndReason,
@@ -21,9 +24,16 @@ import { interpolate } from '@/i18n/translations';
 import { playCaptureSound } from '@/lib/audio';
 import { Board2P } from './Board2P';
 import { Board3P } from './Board3P';
+import type { BoardEffectOverlays } from './boardEffectsTypes';
+import { BoardVisualWrapper } from './BoardVisualWrapper';
+import { CardActivationBanner } from './CardActivationBanner';
+import { CardIcon } from './CardIcon';
+import { CardsWikiModal } from './CardsWikiModal';
 import { ChatPanel } from './ChatPanel';
+import { DisasterCardsTray } from './DisasterCardsTray';
 import { Icon } from './Icon';
 import { PlayerCard } from './PlayerCard';
+import { SyncedMusicPlayer } from './SyncedMusicPlayer';
 
 interface GameScreenProps {
   room: RoomRecord;
@@ -33,8 +43,15 @@ interface GameScreenProps {
   onlineIds: Set<string>;
   serverClockOffsetMs: number;
   onMove: (move: Move) => void;
+  onPlayCard: (instanceId: string) => Promise<void>;
   onGameAction: (
-    type: 'resign' | 'offer_draw' | 'accept_draw' | 'decline_draw' | 'claim_timeout'
+    type:
+      | 'resign'
+      | 'offer_draw'
+      | 'accept_draw'
+      | 'decline_draw'
+      | 'claim_timeout'
+      | 'claim_blitz'
   ) => Promise<void>;
   onRematch: () => Promise<void>;
   onSendChat: (body: string) => Promise<void>;
@@ -42,7 +59,7 @@ interface GameScreenProps {
 
 interface PendingSelection {
   originCellId: number;
-  steps: number[]; // [from, ...hopsSoFar]
+  steps: number[];
   capturedSoFar: number[];
   candidates: Move[];
 }
@@ -64,11 +81,12 @@ export function GameScreen({
   onlineIds,
   serverClockOffsetMs,
   onMove,
+  onPlayCard,
   onGameAction,
   onRematch,
   onSendChat,
 }: GameScreenProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const me = room.players.find((p) => p.id === playerId);
   const myColor = me?.color;
   const isEliminated = myColor ? state.eliminatedPlayers.includes(myColor) : false;
@@ -76,36 +94,106 @@ export function GameScreen({
     myColor && state.activePlayers.includes(myColor) && !state.finished
   );
   const isMyTurn = isActivePlayer && state.currentTurn === myColor;
+  const cardsEnabled = state.cards?.enabled !== false;
 
   const [extraRotSteps, setExtraRotSteps] = useState(0);
   const [selection, setSelection] = useState<PendingSelection | null>(null);
   const [viewPly, setViewPly] = useState<number | null>(null);
   const [confirmingResign, setConfirmingResign] = useState(false);
   const [rematchBusy, setRematchBusy] = useState(false);
+  const [cardsTrayOpen, setCardsTrayOpen] = useState(false);
+  const [wikiOpen, setWikiOpen] = useState(false);
+  const [cardBusy, setCardBusy] = useState(false);
+  const [dismissedMirages, setDismissedMirages] = useState<Set<number>>(new Set());
+  const [spinExtraDeg, setSpinExtraDeg] = useState(0);
   const [tickNow, setTickNow] = useState(() => Date.now());
+
   const timeoutClaimedVersionRef = useRef<number>(-1);
+  const blitzClaimedDeadlineRef = useRef<number>(-1);
+  const freezeSnapshotRef = useRef<{
+    effectId: string;
+    board: Record<number, Piece>;
+  } | null>(null);
 
-  const isViewingHistory = viewPly !== null;
+  const serverNowEst = tickNow + serverClockOffsetMs;
 
-  // Reset partial selection whenever board version / turn changes
+  // Compute currently live visual effects
+  const activeVisualEffects = useMemo(() => {
+    const list = state.cards?.activeVisual ?? [];
+    return list.filter((v) => v.expiresAt > serverNowEst);
+  }, [state.cards?.activeVisual, serverNowEst]);
+
+  const activeVisualIds = useMemo(
+    () => new Set(activeVisualEffects.map((v) => v.cardId)),
+    [activeVisualEffects]
+  );
+
+  // Reset dismissed mirages when a new Mirage (#6) instance activates
+  const mirageEffect = activeVisualEffects.find((v) => v.cardId === 6);
+  const mirageInstId = mirageEffect?.instanceId ?? null;
+  useEffect(() => {
+    setDismissedMirages(new Set());
+  }, [mirageInstId]);
+
+  // Card #26 Freeze Frame: capture board snapshot for the 4-second freeze window
+  const freezeEffect = activeVisualEffects.find((v) => v.cardId === 26);
+  if (freezeEffect) {
+    if (
+      !freezeSnapshotRef.current ||
+      freezeSnapshotRef.current.effectId !== freezeEffect.instanceId
+    ) {
+      freezeSnapshotRef.current = {
+        effectId: freezeEffect.instanceId,
+        board: state.board,
+      };
+    }
+  } else if (freezeSnapshotRef.current) {
+    freezeSnapshotRef.current = null;
+  }
+
+  // Smooth continuous SVG rotation for #8 Centrifuge (360°/10s) and #30 Eternal Drift (360°/30s)
+  const centrifugeEff = activeVisualEffects.find((v) => v.cardId === 8);
+  const driftEff = activeVisualEffects.find((v) => v.cardId === 30);
+  const spinSource = centrifugeEff || driftEff;
+
+  useEffect(() => {
+    if (!spinSource) {
+      setSpinExtraDeg(0);
+      return;
+    }
+    const periodMs = spinSource.cardId === 8 ? 10_000 : 30_000;
+    let rafId = 0;
+    const step = () => {
+      const elapsed = Math.max(0, Date.now() + serverClockOffsetMs - spinSource.startedAt);
+      setSpinExtraDeg(((elapsed % periodMs) / periodMs) * 360);
+      rafId = requestAnimationFrame(step);
+    };
+    rafId = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(rafId);
+  }, [spinSource, serverClockOffsetMs]);
+
+  const isBlindMatch = activeVisualIds.has(29);
+  const isBlindClock = activeVisualIds.has(9) || isBlindMatch;
+  const isAnonymized = activeVisualIds.has(24);
+  const isViewingHistory = viewPly !== null && !isBlindMatch;
+
   useEffect(() => {
     setSelection(null);
     setConfirmingResign(false);
   }, [room.version, state.currentTurn, state.finished]);
 
-  // Escape cancels uncommitted selection
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setSelection(null);
         setConfirmingResign(false);
-      } else if (e.key === 'ArrowLeft') {
+      } else if (e.key === 'ArrowLeft' && !isBlindMatch) {
         setViewPly((prev) => {
           if (state.history.length === 0) return null;
           if (prev === null) return Math.max(0, state.history.length - 1);
           return Math.max(0, prev - 1);
         });
-      } else if (e.key === 'ArrowRight') {
+      } else if (e.key === 'ArrowRight' && !isBlindMatch) {
         setViewPly((prev) => {
           if (prev === null) return null;
           if (prev + 1 >= state.history.length) return null;
@@ -115,74 +203,108 @@ export function GameScreen({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [state.history.length]);
+  }, [state.history.length, isBlindMatch]);
 
-  // Smooth clock ticker (100ms) + authoritative timeout claim when clock hits 0
+  // Unified 100ms ticker for clocks, visual effect expiration, and Blitz Rush (#45) 7s deadline
   useEffect(() => {
-    if (state.finished || !state.clocksMs || state.lastMoveAt === null) return;
+    const needTick =
+      (!state.finished && (Boolean(state.clocksMs) || Boolean(state.cards?.turnDeadlineAt))) ||
+      (state.cards?.activeVisual?.length ?? 0) > 0;
+    if (!needTick) return;
+
     const interval = setInterval(() => {
       const now = Date.now();
       setTickNow(now);
 
       const serverEst = now + serverClockOffsetMs;
-      const remaining =
-        state.clocksMs![state.currentTurn] - Math.max(0, serverEst - state.lastMoveAt!);
-      if (remaining <= 0 && timeoutClaimedVersionRef.current !== room.version) {
-        timeoutClaimedVersionRef.current = room.version;
-        onGameAction('claim_timeout').catch(() => {});
+      if (!state.finished && state.clocksMs && state.lastMoveAt !== null) {
+        const remaining =
+          state.clocksMs[state.currentTurn] - Math.max(0, serverEst - state.lastMoveAt);
+        if (remaining <= 0 && timeoutClaimedVersionRef.current !== room.version) {
+          timeoutClaimedVersionRef.current = room.version;
+          onGameAction('claim_timeout').catch(() => {});
+        }
+      }
+
+      const blitzDeadline = state.cards?.turnDeadlineAt;
+      if (
+        !state.finished &&
+        blitzDeadline &&
+        serverEst >= blitzDeadline &&
+        blitzClaimedDeadlineRef.current !== blitzDeadline
+      ) {
+        blitzClaimedDeadlineRef.current = blitzDeadline;
+        onGameAction('claim_blitz').catch(() => {});
       }
     }, 100);
     return () => clearInterval(interval);
-  }, [state.finished, state.clocksMs, state.lastMoveAt, state.currentTurn, room.version, serverClockOffsetMs, onGameAction]);
+  }, [
+    state.finished,
+    state.clocksMs,
+    state.lastMoveAt,
+    state.currentTurn,
+    state.cards?.turnDeadlineAt,
+    state.cards?.activeVisual?.length,
+    room.version,
+    serverClockOffsetMs,
+    onGameAction,
+  ]);
 
   const liveClocks = useMemo(() => {
     if (!state.clocksMs) return null;
     const next = { ...state.clocksMs };
     if (!state.finished && state.lastMoveAt !== null) {
-      const serverEst = tickNow + serverClockOffsetMs;
-      const elapsed = Math.max(0, serverEst - state.lastMoveAt);
+      const elapsed = Math.max(0, serverNowEst - state.lastMoveAt);
       next[state.currentTurn] = Math.max(0, next[state.currentTurn] - elapsed);
     }
     return next;
-  }, [state.clocksMs, state.finished, state.lastMoveAt, state.currentTurn, tickNow, serverClockOffsetMs]);
+  }, [state.clocksMs, state.finished, state.lastMoveAt, state.currentTurn, serverNowEst]);
+
+  const blitzRemainingSec = useMemo(() => {
+    const dl = state.cards?.turnDeadlineAt;
+    if (state.finished || !dl) return null;
+    return Math.max(0, Math.ceil((dl - serverNowEst) / 1000));
+  }, [state.finished, state.cards?.turnDeadlineAt, serverNowEst]);
 
   const legalMoves = useMemo(() => {
     if (!isMyTurn || isViewingHistory) return [];
-    return getLegalMoves(state.mode, state.board, myColor!, state.settings);
-  }, [isMyTurn, isViewingHistory, state.mode, state.board, myColor, state.settings]);
+    return getLegalMovesForState(state, myColor!);
+  }, [isMyTurn, isViewingHistory, state, myColor]);
 
-  const hasMandatoryCapture = useMemo(
-    () =>
-      isMyTurn &&
-      state.settings.mandatoryCapture &&
-      legalMoves.length > 0 &&
-      legalMoves[0].captures.length > 0,
-    [isMyTurn, state.settings.mandatoryCapture, legalMoves]
-  );
+  const hasMandatoryCapture = useMemo(() => {
+    if (!isMyTurn || legalMoves.length === 0) return false;
+    const mods = extractCardModifiers(state, myColor!);
+    return (
+      (state.settings.mandatoryCapture || mods.bloodHarvest) &&
+      !mods.truce &&
+      legalMoves[0].captures.length > 0
+    );
+  }, [isMyTurn, state, myColor, legalMoves]);
 
   const movableCellIds = useMemo(() => {
     const set = new Set<number>();
-    for (const m of legalMoves) {
-      set.add(m.from);
-    }
+    for (const m of legalMoves) set.add(m.from);
     return set;
   }, [legalMoves]);
 
-  // Compute displayed board (supports both history review and in-progress multi-step capture)
   const displayedBoard: Record<number, Piece> = useMemo(() => {
     if (isViewingHistory) {
       if (viewPly === 0) return state.initialBoard;
       return state.history[viewPly - 1]?.boardAfter ?? state.board;
     }
 
+    // Card #26 Freeze Frame freezes visible board snapshot for 4s
+    const baseBoard = freezeSnapshotRef.current
+      ? freezeSnapshotRef.current.board
+      : state.board;
+
     if (!selection || selection.steps.length <= 1) {
-      return state.board;
+      return baseBoard;
     }
 
-    // Visually move the piece along the intermediate hops while keeping Turkish-strike captured pieces dimmed
-    const copy: Record<number, Piece> = { ...state.board };
+    const copy: Record<number, Piece> = { ...baseBoard };
     const originPiece = copy[selection.originCellId];
-    if (!originPiece) return state.board;
+    if (!originPiece) return baseBoard;
 
     delete copy[selection.originCellId];
     const currentPos = selection.steps[selection.steps.length - 1];
@@ -199,7 +321,16 @@ export function GameScreen({
       king: becameKing,
     };
     return copy;
-  }, [isViewingHistory, viewPly, state.initialBoard, state.history, state.board, selection, state.mode, state.settings.variant]);
+  }, [
+    isViewingHistory,
+    viewPly,
+    state.initialBoard,
+    state.history,
+    state.board,
+    selection,
+    state.mode,
+    state.settings.variant,
+  ]);
 
   const displayedLastMove: Move | null = useMemo(() => {
     if (isViewingHistory) {
@@ -224,9 +355,7 @@ export function GameScreen({
       const nextCell = m.path[nextStepIdx];
       if (nextCell !== undefined) {
         targets.add(nextCell);
-        if (m.captures.length > 0) {
-          capTargets.add(nextCell);
-        }
+        if (m.captures.length > 0) capTargets.add(nextCell);
       }
     }
     return { targetCellIds: targets, captureTargetCellIds: capTargets };
@@ -237,18 +366,71 @@ export function GameScreen({
     [selection]
   );
 
+  // Build unified physical + SVG visual overlays for Board2P / Board3P
+  const boardEffects: BoardEffectOverlays = useMemo(() => {
+    const physical = state.cards?.activePhysical ?? [];
+    const sinkholes = new Set<number>();
+    const meteorCells = new Set<number>();
+    const portalCells = new Set<number>();
+    const mineCells = new Set<number>();
+    const frozenPieceIds = new Set<string>();
+    const armoredPieceIds = new Set<string>();
+    const tempCrownPieceIds = new Set<string>();
+    let centerZoneKind: 'vortex' | 'quarantine' | null = null;
+
+    for (const eff of physical) {
+      if (eff.cardId === 31) eff.cells?.forEach((c) => sinkholes.add(c));
+      if (eff.cardId === 32 && !eff.triggered) eff.cells?.forEach((c) => meteorCells.add(c));
+      if (eff.cardId === 33) eff.pieceIds?.forEach((id) => frozenPieceIds.add(id));
+      if (eff.cardId === 38) eff.pieceIds?.forEach((id) => tempCrownPieceIds.add(id));
+      if (eff.cardId === 40 && !centerZoneKind) centerZoneKind = 'vortex';
+      if (eff.cardId === 41) centerZoneKind = 'quarantine';
+      if (eff.cardId === 44) eff.cells?.forEach((c) => portalCells.add(c));
+      if (eff.cardId === 46) eff.cells?.forEach((c) => mineCells.add(c));
+      if (eff.cardId === 49) eff.pieceIds?.forEach((id) => armoredPieceIds.add(id));
+    }
+
+    const centerZoneCells = new Set<number>(
+      centerZoneKind ? getCenterCellIds(state.mode) : []
+    );
+
+    const miragePieces = (mirageEffect?.miragePieces ?? []).filter(
+      (mp) => !dismissedMirages.has(mp.cellId)
+    );
+
+    return {
+      sinkholes,
+      meteorCells,
+      portalCells,
+      mineCells,
+      centerZoneCells,
+      centerZoneKind,
+      frozenPieceIds,
+      armoredPieceIds,
+      tempCrownPieceIds,
+      miragePieces,
+      onDismissMirage: (cid: number) =>
+        setDismissedMirages((prev) => new Set([...prev, cid])),
+      doubleVision: activeVisualIds.has(10),
+      camouflage: activeVisualIds.has(12),
+      falseCrowns: activeVisualIds.has(17),
+      blindMatch: isBlindMatch,
+      gridShift: activeVisualIds.has(25),
+      colorSwap: activeVisualIds.has(27),
+      hideLastMove: activeVisualIds.has(13),
+    };
+  }, [state.cards?.activePhysical, state.mode, mirageEffect, dismissedMirages, activeVisualIds, isBlindMatch]);
+
   const handleCellClick = useCallback(
     (cellId: number) => {
       if (!isMyTurn || isViewingHistory) return;
 
-      // 1) If a piece is already selected and user clicked a valid next-step target
       if (selection && targetCellIds.has(cellId)) {
         const nextStepIdx = selection.steps.length;
         const matching = selection.candidates.filter(
           (m) => m.path[nextStepIdx] === cellId
         );
 
-        // If exact move completed, commit immediately!
         const completed = matching.find((m) => m.path.length === nextStepIdx + 1);
         if (completed && matching.length === 1) {
           setSelection(null);
@@ -256,7 +438,6 @@ export function GameScreen({
           return;
         }
 
-        // Otherwise advance one hop in a multi-capture chain
         if (matching.length > 0) {
           const capPieceId = matching[0].captures[nextStepIdx - 1];
           const nextCaptured =
@@ -274,7 +455,6 @@ export function GameScreen({
         }
       }
 
-      // 2) If user clicked their own movable piece (and isn't locked mid-hop, or clicks another movable piece to switch)
       if (movableCellIds.has(cellId)) {
         if (selection && selection.originCellId === cellId && selection.steps.length === 1) {
           setSelection(null);
@@ -290,22 +470,42 @@ export function GameScreen({
         return;
       }
 
-      // 3) Clicking anywhere else cancels current selection
       setSelection(null);
     },
     [isMyTurn, isViewingHistory, selection, targetCellIds, movableCellIds, legalMoves, onMove]
   );
 
+  const upsideDownDeg = activeVisualIds.has(7) ? 180 : 0;
   const rotationDeg =
     getBaseRotation(state.mode, myColor) +
-    extraRotSteps * (state.mode === '3p' ? 120 : 180);
+    extraRotSteps * (state.mode === '3p' ? 120 : 180) +
+    upsideDownDeg +
+    spinExtraDeg;
+
+  // Approximate selected piece normalized position for #28 Polar Night dual spotlight
+  const selectedNormalizedPos = useMemo(() => {
+    if (selectedCellId === null) return null;
+    const graph = getBoardGraph(state.mode);
+    const cell = graph.cells[selectedCellId];
+    if (!cell) return null;
+    const rad = (((rotationDeg % 360) + 360) % 360) * (Math.PI / 180);
+    if (state.mode === '2p') {
+      const dx = cell.center.x - 400;
+      const dy = cell.center.y - 400;
+      const rx = dx * Math.cos(rad) - dy * Math.sin(rad) + 400;
+      const ry = dx * Math.sin(rad) + dy * Math.cos(rad) + 400;
+      return { xPct: ((rx + 28) / 856) * 100, yPct: ((ry + 28) / 856) * 100 };
+    }
+    const rx = cell.center.x * Math.cos(rad) - cell.center.y * Math.sin(rad);
+    const ry = cell.center.x * Math.sin(rad) + cell.center.y * Math.cos(rad);
+    return { xPct: ((rx + 226) / 452) * 100, yPct: ((ry + 212) / 424) * 100 };
+  }, [selectedCellId, state.mode, rotationDeg]);
 
   const pieceCounts = useMemo(
     () => countPiecesByColor(displayedBoard),
     [displayedBoard]
   );
 
-  // Order player cards: opponents on top, self at the bottom (draughts.io style)
   const orderedPlayers: RoomPlayer[] = useMemo(() => {
     const byColor = new Map(room.players.map((p) => [p.color, p]));
     const inOrder = state.turnOrder
@@ -316,6 +516,27 @@ export function GameScreen({
     const self = inOrder.find((p) => p.color === myColor);
     return self ? [...others, self] : inOrder;
   }, [room.players, state.turnOrder, myColor]);
+
+  const myHand = myColor ? state.cards?.hands[myColor] ?? [] : [];
+
+  // Compact active effects chips
+  const activeChips = useMemo(() => {
+    const activePhysical = state.cards?.activePhysical ?? [];
+    const chips: Array<{ key: string; cardId: number; badge: string }> = [];
+    for (const v of activeVisualEffects) {
+      const remSec = Math.max(1, Math.ceil((v.expiresAt - serverNowEst) / 1000));
+      chips.push({ key: `v_${v.instanceId}`, cardId: v.cardId, badge: `${remSec}s` });
+    }
+    for (const p of activePhysical) {
+      const remRounds = Math.max(1, p.expiresAtRound - (state.cards?.completedRounds ?? 0));
+      chips.push({
+        key: `p_${p.instanceId}`,
+        cardId: p.cardId,
+        badge: `${remRounds}${locale === 'ru' ? ' кр' : ' rd'}`,
+      });
+    }
+    return chips;
+  }, [activeVisualEffects, state.cards?.activePhysical, serverNowEst, state.cards?.completedRounds, locale]);
 
   const currentTurnPlayer = room.players.find((p) => p.color === state.currentTurn);
   const drawOfferPlayer = state.drawOffer
@@ -356,25 +577,19 @@ export function GameScreen({
     : null;
 
   const canGoPrev =
-    state.history.length > 0 && (viewPly === null || viewPly > 0);
-  const canGoNext = viewPly !== null;
+    !isBlindMatch && state.history.length > 0 && (viewPly === null || viewPly > 0);
+  const canGoNext = !isBlindMatch && viewPly !== null;
 
   const handlePrev = () => {
     if (!canGoPrev) return;
-    if (viewPly === null) {
-      setViewPly(Math.max(0, state.history.length - 1));
-    } else {
-      setViewPly(Math.max(0, viewPly - 1));
-    }
+    if (viewPly === null) setViewPly(Math.max(0, state.history.length - 1));
+    else setViewPly(Math.max(0, viewPly - 1));
   };
 
   const handleNext = () => {
     if (!canGoNext) return;
-    if (viewPly + 1 >= state.history.length) {
-      setViewPly(null);
-    } else {
-      setViewPly(viewPly + 1);
-    }
+    if (viewPly + 1 >= state.history.length) setViewPly(null);
+    else setViewPly(viewPly + 1);
   };
 
   const handleResignClick = async () => {
@@ -406,13 +621,65 @@ export function GameScreen({
     }
   };
 
+  const handlePlayCard = async (instanceId: string) => {
+    if (cardBusy || !isActivePlayer) return;
+    setCardBusy(true);
+    try {
+      await onPlayCard(instanceId);
+      setCardsTrayOpen(false);
+    } finally {
+      setCardBusy(false);
+    }
+  };
+
   return (
     <div className="w-full min-h-[calc(100vh-44px)] lg:h-[calc(100vh-44px)] lg:overflow-hidden grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_212px_280px] gap-3 p-3 bg-[#262421]">
-      {/* Left / Center Zone: Board + compact status & action bar */}
+      {/* Left / Center Zone: Board + floating music + card banners + UNO hand + controls */}
       <div className="relative flex flex-col items-center justify-between min-h-0 gap-2">
-        {/* Board container scaled cleanly to available viewport */}
+        {/* Board play zone */}
         <div className="flex-1 w-full min-h-[320px] lg:min-h-0 flex items-center justify-center relative">
-          <div className="w-full h-full max-w-[min(86vh,760px)] max-h-full aspect-square flex items-center justify-center">
+          {/* Synchronized Background Music (Infinitode 2 tracks 4-48) */}
+          <SyncedMusicPlayer
+            music={state.music}
+            serverClockOffsetMs={serverClockOffsetMs}
+          />
+
+          {/* Card Activation Notification + Real Freesound SFX */}
+          <CardActivationBanner
+            notice={state.cards?.lastActivation ?? null}
+            players={room.players}
+            anonymized={isAnonymized}
+          />
+
+          {/* Active Disaster Effects compact chips (top-right of play area) */}
+          {activeChips.length > 0 && (
+            <div className="absolute top-2 right-2 z-20 flex flex-col items-end gap-1 pointer-events-none">
+              {activeChips.slice(0, 5).map((chip) => {
+                const def = getDisasterCardDef(chip.cardId);
+                if (!def) return null;
+                return (
+                  <div
+                    key={chip.key}
+                    className="px-2 py-1 bg-[#312E2B]/95 border rounded-[2px] flex items-center gap-1.5 text-[11px]"
+                    style={{ borderColor: `${def.accentColor}99` }}
+                  >
+                    <CardIcon src={def.iconPath} color={def.accentColor} size={14} />
+                    <span className="text-[#E6E3DF] font-medium">
+                      {locale === 'ru' ? def.nameRu : def.nameEn}
+                    </span>
+                    <span className="text-[#9E9A94] tabular-nums">{chip.badge}</span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Wrapped SVG Board with all 30 visual + 20 physical effects */}
+          <BoardVisualWrapper
+            activeVisualIds={activeVisualIds}
+            activeVisualEffects={activeVisualEffects}
+            selectedNormalizedPos={selectedNormalizedPos}
+          >
             {state.mode === '3p' ? (
               <Board3P
                 board={displayedBoard}
@@ -425,6 +692,7 @@ export function GameScreen({
                 lastMove={displayedLastMove}
                 showHints={state.settings.showHints}
                 interactive={isMyTurn && !isViewingHistory}
+                effects={boardEffects}
                 onCellClick={handleCellClick}
               />
             ) : (
@@ -439,14 +707,29 @@ export function GameScreen({
                 lastMove={displayedLastMove}
                 showHints={state.settings.showHints}
                 interactive={isMyTurn && !isViewingHistory}
+                effects={boardEffects}
                 onCellClick={handleCellClick}
               />
             )}
-          </div>
+          </BoardVisualWrapper>
 
-          {/* Game Over modal centered over board (flat, zero backdrop-blur) */}
+          {/* UNO-Style Cards Hand Tray sliding up from bottom */}
+          {cardsEnabled && (
+            <DisasterCardsTray
+              open={cardsTrayOpen}
+              hand={myHand}
+              completedRounds={state.cards?.completedRounds ?? 0}
+              canPlay={isActivePlayer}
+              busy={cardBusy}
+              onPlayCard={(id) => void handlePlayCard(id)}
+              onOpenWiki={() => setWikiOpen(true)}
+              onClose={() => setCardsTrayOpen(false)}
+            />
+          )}
+
+          {/* Game Over modal */}
           {state.finished && (
-            <div className="absolute inset-0 bg-black/60 flex items-center justify-center p-4 z-20">
+            <div className="absolute inset-0 bg-black/60 flex items-center justify-center p-4 z-30">
               <div className="w-full max-w-[360px] bg-[#312E2B] border border-[#45423E] rounded-[3px] p-5">
                 <div className="flex items-center gap-2 mb-1">
                   <Icon name="trophy" size={20} className="text-[#C99A3B]" />
@@ -467,7 +750,6 @@ export function GameScreen({
                   </div>
                 </div>
 
-                {/* Per-player capture & piece stats */}
                 <div className="space-y-1.5 mb-4">
                   {orderedPlayers.map((p) => (
                     <div
@@ -520,15 +802,16 @@ export function GameScreen({
           )}
         </div>
 
-        {/* Status strip + draughts.io-style compact bottom control bar */}
-        <div className="w-full max-w-[540px] shrink-0 space-y-1.5">
-          {/* Status / Draw Offer / History banner */}
+        {/* Status strip + draughts.io compact bottom deck */}
+        <div className="w-full max-w-[560px] shrink-0 space-y-1.5">
           <div className="min-h-[34px] px-3 py-1.5 bg-[#2B2926] border border-[#45423E] rounded-[2px] flex flex-wrap items-center justify-between gap-2 text-[12px]">
             {showIncomingDrawBanner ? (
               <>
                 <span className="text-[#C99A3B] font-medium">
                   {interpolate(t.drawOfferBanner, {
-                    name: drawOfferPlayer?.displayName ?? state.drawOffer!.offeredBy,
+                    name: isAnonymized
+                      ? '???'
+                      : drawOfferPlayer?.displayName ?? state.drawOffer!.offeredBy,
                   })}
                 </span>
                 <div className="flex items-center gap-1.5">
@@ -566,7 +849,7 @@ export function GameScreen({
               </>
             ) : (
               <>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   {!me ? (
                     <span className="text-[#9E9A94]">{t.spectatingBadge}</span>
                   ) : isEliminated ? (
@@ -576,7 +859,9 @@ export function GameScreen({
                   ) : (
                     <span className="text-[#E6E3DF]">
                       {interpolate(t.turnOf, {
-                        name: currentTurnPlayer?.displayName ?? state.currentTurn,
+                        name: isAnonymized
+                          ? '???'
+                          : currentTurnPlayer?.displayName ?? state.currentTurn,
                       })}
                     </span>
                   )}
@@ -584,6 +869,19 @@ export function GameScreen({
                   {hasMandatoryCapture && (
                     <span className="px-1.5 py-0.5 text-[11px] bg-[#C99A3B]/20 text-[#C99A3B] border border-[#C99A3B]/40 rounded-[2px]">
                       {t.mustCapture}
+                    </span>
+                  )}
+
+                  {isMyTurn && (state.cards?.doubleStepBonusRemaining ?? 0) > 0 && (
+                    <span className="px-1.5 py-0.5 text-[11px] bg-[#629924]/25 text-[#A5DB6B] border border-[#629924]/50 rounded-[2px]">
+                      {t.cardsDoubleStepNotice}
+                    </span>
+                  )}
+
+                  {blitzRemainingSec !== null && (
+                    <span className="px-1.5 py-0.5 text-[11px] font-semibold tabular-nums bg-[#A83B3B]/30 text-[#E6A3A3] border border-[#A83B3B] rounded-[2px] inline-flex items-center gap-1">
+                      <Icon name="bolt" size={12} />
+                      {interpolate(t.cardsBlitzNotice, { sec: blitzRemainingSec })}
                     </span>
                   )}
                 </div>
@@ -594,7 +892,7 @@ export function GameScreen({
                   </span>
                 )}
 
-                {state.history.length > 0 && !state.drawOffer && (
+                {state.history.length > 0 && !state.drawOffer && !isBlindMatch && (
                   <span className="text-[#9E9A94] tabular-nums">
                     #{state.history.length} ·{' '}
                     {state.history[state.history.length - 1].notation}
@@ -604,8 +902,40 @@ export function GameScreen({
             )}
           </div>
 
-          {/* Action buttons bar (draughts.io flat bottom deck) */}
-          <div className="grid grid-cols-5 bg-[#312E2B] border border-[#45423E] rounded-[2px] divide-x divide-[#45423E]">
+          {/* Action bar (includes Cards button when disaster cards are enabled) */}
+          <div
+            className={`grid bg-[#312E2B] border border-[#45423E] rounded-[2px] divide-x divide-[#45423E] ${
+              cardsEnabled ? 'grid-cols-6' : 'grid-cols-5'
+            }`}
+          >
+            {cardsEnabled && (
+              <button
+                type="button"
+                onClick={() => setCardsTrayOpen((v) => !v)}
+                className={`relative py-2 flex flex-col items-center justify-center gap-0.5 cursor-pointer ${
+                  cardsTrayOpen
+                    ? 'bg-[#629924] text-white'
+                    : 'text-[#E6E3DF] hover:bg-[#3C3935]'
+                }`}
+              >
+                <div className="relative">
+                  <Icon name="style" size={18} />
+                  {myHand.length > 0 && (
+                    <span className="absolute -top-1.5 -right-2.5 min-w-[15px] h-[15px] px-1 rounded-[2px] bg-[#C99A3B] text-[#262421] text-[10px] font-bold tabular-nums flex items-center justify-center">
+                      {myHand.length}
+                    </span>
+                  )}
+                </div>
+                <span
+                  className={`text-[11px] ${
+                    cardsTrayOpen ? 'text-white font-medium' : 'text-[#9E9A94]'
+                  }`}
+                >
+                  {t.cardsButton}
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
               disabled={!canGoPrev}
@@ -668,7 +998,7 @@ export function GameScreen({
         </div>
       </div>
 
-      {/* Middle narrow column: Compact player cards */}
+      {/* Middle narrow column: Player cards */}
       <div className="flex flex-col justify-between gap-2.5 min-h-0">
         <div className="space-y-2.5">
           {orderedPlayers
@@ -683,11 +1013,12 @@ export function GameScreen({
                 isEliminated={state.eliminatedPlayers.includes(player.color)}
                 isSelf={false}
                 isOnline={onlineIds.has(player.id)}
+                blindClock={isBlindClock}
+                anonymized={isAnonymized}
               />
             ))}
         </div>
 
-        {/* Self player card anchored at the bottom (matching draughts.io reference) */}
         {me && (
           <PlayerCard
             player={me}
@@ -697,17 +1028,23 @@ export function GameScreen({
             isEliminated={state.eliminatedPlayers.includes(me.color)}
             isSelf={true}
             isOnline={true}
+            blindClock={isBlindClock}
+            anonymized={isAnonymized}
           />
         )}
       </div>
 
-      {/* Right column (~280px): Chat */}
+      {/* Right column: Chat with Images, Drag-and-Drop, Live GIFs & Lightbox */}
       <ChatPanel
         messages={messages}
         disabled={!state.settings.chatEnabled}
+        anonymized={isAnonymized}
         onSend={onSendChat}
         className="h-[340px] lg:h-full"
       />
+
+      {/* Minimalistic 50-Card Wiki Modal */}
+      <CardsWikiModal open={wikiOpen} onClose={() => setWikiOpen(false)} />
     </div>
   );
 }

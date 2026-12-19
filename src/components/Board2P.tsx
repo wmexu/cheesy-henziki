@@ -2,11 +2,15 @@
 
 import React, { useMemo } from 'react';
 import { get2PGeometry, type Move, type Piece } from '@/engine';
+import {
+  mapVisualOwner,
+  type BoardEffectOverlays,
+} from './boardEffectsTypes';
 import { CheckerPiece } from './CheckerPiece';
 
 interface Board2PProps {
   board: Record<number, Piece>;
-  rotationDeg: number; // 0 or 180
+  rotationDeg: number;
   selectedCellId: number | null;
   targetCellIds: Set<number>;
   captureTargetCellIds: Set<number>;
@@ -15,6 +19,7 @@ interface Board2PProps {
   lastMove: Move | null;
   showHints: boolean;
   interactive: boolean;
+  effects?: BoardEffectOverlays;
   onCellClick: (cellId: number) => void;
 }
 
@@ -32,11 +37,12 @@ export function Board2P({
   lastMove,
   showHints,
   interactive,
+  effects,
   onCellClick,
 }: Board2PProps) {
   const geom = useMemo(() => get2PGeometry(), []);
   const normRot = ((rotationDeg % 360) + 360) % 360;
-  const isFlipped = normRot === 180;
+  const isFlipped = Math.abs(normRot - 180) < 45;
 
   const pieceEntries = useMemo(() => {
     return Object.entries(board)
@@ -49,9 +55,11 @@ export function Board2P({
   }, [board, geom]);
 
   const lastMoveCells = useMemo(() => {
-    if (!lastMove) return new Set<number>();
+    if (!lastMove || effects?.hideLastMove || effects?.blindMatch) return new Set<number>();
     return new Set<number>([lastMove.from, lastMove.to]);
-  }, [lastMove]);
+  }, [lastMove, effects?.hideLastMove, effects?.blindMatch]);
+
+  const effectiveShowHints = showHints && !effects?.hideLastMove && !effects?.blindMatch;
 
   return (
     <svg
@@ -60,7 +68,6 @@ export function Board2P({
       role="img"
       aria-label="8x8 Draughts Board"
     >
-      {/* Flat wooden outer frame */}
       <rect
         x={-28}
         y={-28}
@@ -81,81 +88,231 @@ export function Board2P({
         strokeWidth={2}
       />
 
-      {/* Rotatable board surface + pieces */}
       <g transform={`rotate(${normRot} 400 400)`}>
-        {geom.allCells.map((cell) => {
-          const x = cell.col * geom.cellSize;
-          const y = (7 - cell.row) * geom.cellSize;
-          const isSelected = cell.isDark && selectedCellId === cell.id;
-          const isTarget = cell.isDark && targetCellIds.has(cell.id);
-          const isCaptureTarget = cell.isDark && captureTargetCellIds.has(cell.id);
-          const isLastMove = cell.isDark && lastMoveCells.has(cell.id);
-          const isMovable = cell.isDark && movableCellIds.has(cell.id);
-          const canClick =
-            interactive && cell.isDark && (isMovable || isTarget || isSelected);
+        {/* Squares layer (shifted by quarter tile during #25 Grid Shift) */}
+        <g transform={effects?.gridShift ? 'translate(25, 25)' : undefined}>
+          {geom.allCells.map((cell) => {
+            const x = cell.col * geom.cellSize;
+            const y = (7 - cell.row) * geom.cellSize;
+            const isSelected =
+              cell.isDark && selectedCellId === cell.id && !effects?.hideLastMove && !effects?.blindMatch;
+            const isTarget = cell.isDark && targetCellIds.has(cell.id);
+            const isCaptureTarget = cell.isDark && captureTargetCellIds.has(cell.id);
+            const isLastMove = cell.isDark && lastMoveCells.has(cell.id);
+            const isMovable = cell.isDark && movableCellIds.has(cell.id);
+            const isSinkhole = cell.isDark && Boolean(effects?.sinkholes.has(cell.id));
+            const isMeteor = cell.isDark && Boolean(effects?.meteorCells.has(cell.id));
+            const isPortal = cell.isDark && Boolean(effects?.portalCells.has(cell.id));
+            const isMine = cell.isDark && Boolean(effects?.mineCells.has(cell.id));
+            const isCenterZone =
+              cell.isDark && Boolean(effects?.centerZoneCells.has(cell.id));
+            const canClick =
+              interactive && cell.isDark && (isMovable || isTarget || isSelected);
 
-          return (
-            <g
-              key={cell.key}
-              onClick={cell.isDark && interactive ? () => onCellClick(cell.id) : undefined}
-              className={canClick ? 'cursor-pointer' : undefined}
-            >
-              <rect
-                x={x}
-                y={y}
-                width={geom.cellSize}
-                height={geom.cellSize}
-                fill={cell.isDark ? '#9E7853' : '#D7BA95'}
-              />
-
-              {isLastMove && (
+            return (
+              <g
+                key={cell.key}
+                onClick={cell.isDark && interactive ? () => onCellClick(cell.id) : undefined}
+                className={canClick ? 'cursor-pointer' : undefined}
+              >
                 <rect
                   x={x}
                   y={y}
                   width={geom.cellSize}
                   height={geom.cellSize}
-                  fill="rgba(201, 154, 59, 0.34)"
+                  fill={isSinkhole ? '#1B1917' : cell.isDark ? '#9E7853' : '#D7BA95'}
                 />
-              )}
 
-              {isSelected && (
-                <rect
-                  x={x}
-                  y={y}
-                  width={geom.cellSize}
-                  height={geom.cellSize}
-                  fill="rgba(98, 153, 36, 0.45)"
-                />
-              )}
+                {/* #31 Sinkhole cracked void */}
+                {isSinkhole && (
+                  <g stroke="#4A4540" strokeWidth={3} pointerEvents="none">
+                    <line x1={x + 12} y1={y + 12} x2={x + 88} y2={y + 88} />
+                    <line x1={x + 88} y1={y + 12} x2={x + 12} y2={y + 88} />
+                    <rect
+                      x={x + 6}
+                      y={y + 6}
+                      width={88}
+                      height={88}
+                      fill="none"
+                      stroke="#3A3530"
+                      strokeWidth={3}
+                    />
+                  </g>
+                )}
 
-              {isTarget && showHints && (
-                <>
+                {/* #40 Center Vortex / #41 Quarantine center highlight */}
+                {isCenterZone && effects?.centerZoneKind && (
+                  <rect
+                    x={x + 4}
+                    y={y + 4}
+                    width={92}
+                    height={92}
+                    fill={
+                      effects.centerZoneKind === 'quarantine'
+                        ? 'rgba(168, 59, 59, 0.24)'
+                        : 'rgba(201, 154, 59, 0.22)'
+                    }
+                    stroke={
+                      effects.centerZoneKind === 'quarantine' ? '#A83B3B' : '#C99A3B'
+                    }
+                    strokeWidth={3}
+                    strokeDasharray="8 6"
+                    pointerEvents="none"
+                  />
+                )}
+
+                {isLastMove && (
                   <rect
                     x={x}
                     y={y}
                     width={geom.cellSize}
                     height={geom.cellSize}
-                    fill="rgba(98, 153, 36, 0.22)"
+                    fill="rgba(201, 154, 59, 0.34)"
                   />
-                  <circle
-                    cx={cell.center.x}
-                    cy={cell.center.y}
-                    r={isCaptureTarget ? 16 : 13}
-                    fill={isCaptureTarget ? 'none' : 'rgba(98, 153, 36, 0.85)'}
-                    stroke={isCaptureTarget ? '#629924' : 'none'}
-                    strokeWidth={isCaptureTarget ? 6 : 0}
+                )}
+
+                {isSelected && (
+                  <rect
+                    x={x}
+                    y={y}
+                    width={geom.cellSize}
+                    height={geom.cellSize}
+                    fill="rgba(98, 153, 36, 0.45)"
                   />
-                </>
-              )}
+                )}
+
+                {/* #44 Portal ring */}
+                {isPortal && (
+                  <g pointerEvents="none">
+                    <circle
+                      cx={cell.center.x}
+                      cy={cell.center.y}
+                      r={30}
+                      fill="rgba(126, 158, 232, 0.22)"
+                      stroke="#7E9EE8"
+                      strokeWidth={4}
+                      strokeDasharray="10 5"
+                    />
+                    <circle
+                      cx={cell.center.x}
+                      cy={cell.center.y}
+                      r={14}
+                      fill="none"
+                      stroke="#B4C8F5"
+                      strokeWidth={3}
+                    />
+                  </g>
+                )}
+
+                {/* #46 Landmine visible marker */}
+                {isMine && (
+                  <g pointerEvents="none">
+                    <circle
+                      cx={cell.center.x}
+                      cy={cell.center.y}
+                      r={20}
+                      fill="#2B2926"
+                      stroke="#A83B3B"
+                      strokeWidth={4}
+                    />
+                    <circle cx={cell.center.x} cy={cell.center.y} r={6} fill="#C94A3B" />
+                  </g>
+                )}
+
+                {/* #32 Meteor crosshair */}
+                {isMeteor && (
+                  <g stroke="#C94A3B" strokeWidth={3.5} fill="none" pointerEvents="none">
+                    <circle cx={cell.center.x} cy={cell.center.y} r={32} />
+                    <line
+                      x1={cell.center.x - 40}
+                      y1={cell.center.y}
+                      x2={cell.center.x + 40}
+                      y2={cell.center.y}
+                    />
+                    <line
+                      x1={cell.center.x}
+                      y1={cell.center.y - 40}
+                      x2={cell.center.x}
+                      y2={cell.center.y + 40}
+                    />
+                  </g>
+                )}
+
+                {isTarget && effectiveShowHints && (
+                  <>
+                    <rect
+                      x={x}
+                      y={y}
+                      width={geom.cellSize}
+                      height={geom.cellSize}
+                      fill="rgba(98, 153, 36, 0.22)"
+                    />
+                    <circle
+                      cx={cell.center.x}
+                      cy={cell.center.y}
+                      r={isCaptureTarget ? 16 : 13}
+                      fill={isCaptureTarget ? 'none' : 'rgba(98, 153, 36, 0.85)'}
+                      stroke={isCaptureTarget ? '#629924' : 'none'}
+                      strokeWidth={isCaptureTarget ? 6 : 0}
+                    />
+                  </>
+                )}
+              </g>
+            );
+          })}
+        </g>
+
+        {/* #6 Mirage phantom pieces (vanish immediately on click) */}
+        {effects?.miragePieces.map((mp) => {
+          const cell = geom.darkCells[mp.cellId];
+          if (!cell || board[mp.cellId]) return null;
+          return (
+            <g
+              key={`mirage-${mp.cellId}`}
+              style={{
+                transform: `translate(${cell.center.x}px, ${cell.center.y}px)`,
+              }}
+              className="cursor-pointer"
+              onClick={(e) => {
+                e.stopPropagation();
+                effects.onDismissMirage?.(mp.cellId);
+              }}
+            >
+              <CheckerPiece
+                owner={mapVisualOwner(mp.owner, '2p', Boolean(effects.colorSwap))}
+                king={
+                  effects.blindMatch
+                    ? false
+                    : effects.falseCrowns
+                    ? true
+                    : mp.king
+                }
+                radius={geom.uniformPieceRadius}
+                counterRotateDeg={-normRot}
+                camouflage={effects.camouflage}
+              />
             </g>
           );
         })}
 
-        {/* Pieces layer (stable keys for smooth 140ms glides) */}
+        {/* Real pieces layer */}
         {pieceEntries.map(({ cellId, piece, cell }) => {
-          const isSelected = selectedCellId === cellId;
+          const isSelected =
+            selectedCellId === cellId && !effects?.hideLastMove && !effects?.blindMatch;
           const isDimmed = pendingCapturedIds.has(cellId);
           const isMovable = interactive && movableCellIds.has(cellId);
+          const visualOwner = mapVisualOwner(
+            piece.owner,
+            '2p',
+            Boolean(effects?.colorSwap)
+          );
+          const showKing = effects?.blindMatch
+            ? false
+            : effects?.falseCrowns
+            ? true
+            : piece.king;
+          const showTempCrown =
+            !effects?.blindMatch && Boolean(effects?.tempCrownPieceIds.has(piece.id));
 
           return (
             <g
@@ -167,19 +324,36 @@ export function Board2P({
               onClick={interactive ? () => onCellClick(cellId) : undefined}
             >
               <CheckerPiece
-                owner={piece.owner}
-                king={piece.king}
+                owner={visualOwner}
+                king={showKing}
                 radius={geom.uniformPieceRadius}
                 counterRotateDeg={-normRot}
                 dimmed={isDimmed}
                 selected={isSelected}
+                camouflage={Boolean(effects?.camouflage)}
+                frozen={Boolean(effects?.frozenPieceIds.has(piece.id))}
+                armored={Boolean(effects?.armoredPieceIds.has(piece.id))}
+                tempCrown={showTempCrown}
               />
+
+              {/* #10 Double Vision translucent offset clone */}
+              {effects?.doubleVision && (
+                <g transform="translate(14, 7)" opacity={0.42} pointerEvents="none">
+                  <CheckerPiece
+                    owner={visualOwner}
+                    king={showKing}
+                    radius={geom.uniformPieceRadius}
+                    counterRotateDeg={-normRot}
+                    camouflage={Boolean(effects?.camouflage)}
+                  />
+                </g>
+              )}
             </g>
           );
         })}
       </g>
 
-      {/* Upright coordinate labels on the wooden frame */}
+      {/* Upright coordinate labels */}
       {FILES.map((file, idx) => {
         const displayIdx = isFlipped ? 7 - idx : idx;
         return (

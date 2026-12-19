@@ -3,6 +3,7 @@ import {
   applyDrawOffer,
   applyDrawResponse,
   applyResign,
+  checkAndApplyBlitzAutoMove,
   checkAndApplyTimeout,
 } from '@/engine';
 import {
@@ -43,6 +44,21 @@ export async function POST(
     if (type === 'claim_timeout') {
       const check = checkAndApplyTimeout(room.state, now);
       if (!check.timedOut) {
+        return NextResponse.json({ room, serverNow: now });
+      }
+      const nextState = check.result.state;
+      const updated = await updateRoomCas(code, room.version, {
+        state: nextState,
+        status: nextState.finished ? 'finished' : 'playing',
+      });
+      await broadcastRoomEvent(code, 'room_update', { room: updated, serverNow: now });
+      await emitEngineEvents(code, updated.players, check.result.events);
+      return NextResponse.json({ room: updated, serverNow: now });
+    }
+
+    if (type === 'claim_blitz') {
+      const check = checkAndApplyBlitzAutoMove(room.state, now);
+      if (!check.autoMoved) {
         return NextResponse.json({ room, serverNow: now });
       }
       const nextState = check.result.state;

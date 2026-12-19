@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { checkAndApplyTimeout } from '@/engine';
+import { checkAndApplyBlitzAutoMove, checkAndApplyTimeout } from '@/engine';
 import {
   broadcastRoomEvent,
   getDevOnlinePlayerIds,
@@ -28,7 +28,7 @@ export async function GET(
       return NextResponse.json({ error: 'Room not found' }, { status: 404 });
     }
 
-    // Authoritative server-side timeout check on room read
+    // Authoritative server-side timeout & Blitz Rush (#45) checks on room read
     if (room.status === 'playing' && room.state && !room.state.finished) {
       const now = Date.now();
       const timeoutCheck = checkAndApplyTimeout(room.state, now);
@@ -47,6 +47,26 @@ export async function GET(
         } catch (err) {
           if (err instanceof VersionConflictError && err.latestRoom) {
             room = err.latestRoom;
+          }
+        }
+      } else if (room.state.cards?.turnDeadlineAt) {
+        const blitzCheck = checkAndApplyBlitzAutoMove(room.state, now);
+        if (blitzCheck.autoMoved) {
+          try {
+            const nextState = blitzCheck.result.state;
+            room = await updateRoomCas(code, room.version, {
+              state: nextState,
+              status: nextState.finished ? 'finished' : 'playing',
+            });
+            await broadcastRoomEvent(code, 'room_update', {
+              room,
+              serverNow: now,
+            });
+            await emitEngineEvents(code, room.players, blitzCheck.result.events);
+          } catch (err) {
+            if (err instanceof VersionConflictError && err.latestRoom) {
+              room = err.latestRoom;
+            }
           }
         }
       }

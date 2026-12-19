@@ -8,7 +8,7 @@ function findNameByColor(players: RoomPlayer[], color?: PlayerColor): string {
 
 export function encodeSystemMessage(
   type: string,
-  params: Record<string, string | undefined> = {}
+  params: Record<string, string | number | undefined> = {}
 ): string {
   return JSON.stringify({ __sys: type, ...params });
 }
@@ -16,7 +16,7 @@ export function encodeSystemMessage(
 export async function emitSystemMessage(
   roomCode: string,
   type: string,
-  params: Record<string, string | undefined> = {}
+  params: Record<string, string | number | undefined> = {}
 ): Promise<void> {
   const msg = await addMessage({
     roomCode,
@@ -40,6 +40,7 @@ export async function emitEngineEvents(
       color: ev.color,
       name,
       reason: ev.reason,
+      cardId: ev.cardId,
     });
   }
 }

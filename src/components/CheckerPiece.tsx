@@ -5,10 +5,13 @@ interface CheckerPieceProps {
   owner: PieceOwner;
   king: boolean;
   radius: number;
-  /** Counter-rotation in degrees so king crown stays visually upright when board is rotated */
   counterRotateDeg?: number;
   dimmed?: boolean;
   selected?: boolean;
+  camouflage?: boolean;
+  frozen?: boolean;
+  armored?: boolean;
+  tempCrown?: boolean;
 }
 
 const PIECE_PALETTE: Record<
@@ -41,6 +44,13 @@ const PIECE_PALETTE: Record<
   },
 };
 
+const CAMO_PALETTE = {
+  fill: '#916D4B',
+  ring: '#7E5E3F',
+  rim: '#6D5035',
+  crown: '#A8835E',
+};
+
 export function CheckerPiece({
   owner,
   king,
@@ -48,13 +58,16 @@ export function CheckerPiece({
   counterRotateDeg = 0,
   dimmed = false,
   selected = false,
+  camouflage = false,
+  frozen = false,
+  armored = false,
+  tempCrown = false,
 }: CheckerPieceProps) {
-  const p = PIECE_PALETTE[owner];
+  const p = camouflage ? CAMO_PALETTE : PIECE_PALETTE[owner];
   const r = radius;
   const strokeThin = Math.max(0.7, r * 0.065);
   const strokeRing = Math.max(0.8, r * 0.085);
 
-  // Geometric 3-peak flat crown scaled to radius
   const cw = r * 0.36;
   const ch = r * 0.28;
   const crownPoints = [
@@ -69,7 +82,6 @@ export function CheckerPiece({
 
   return (
     <g opacity={dimmed ? 0.38 : 1}>
-      {/* Subtle flat physical thickness offset beneath disc */}
       <circle cx={0} cy={r * 0.09} r={r} fill="rgba(0,0,0,0.32)" />
 
       {/* Outer disc */}
@@ -78,11 +90,21 @@ export function CheckerPiece({
         cy={0}
         r={r}
         fill={p.fill}
-        stroke={selected ? '#629924' : p.rim}
-        strokeWidth={selected ? strokeRing * 1.6 : strokeThin}
+        stroke={
+          selected
+            ? '#629924'
+            : armored
+            ? '#B5C0CC'
+            : frozen
+            ? '#7DC5E3'
+            : p.rim
+        }
+        strokeWidth={
+          selected || armored || frozen ? strokeRing * 1.8 : strokeThin
+        }
       />
 
-      {/* Concentric carved wood rings (matching both draughts.io & wooden hex references) */}
+      {/* Concentric rings */}
       <circle
         cx={0}
         cy={0}
@@ -100,15 +122,55 @@ export function CheckerPiece({
         strokeWidth={strokeThin * 1.1}
       />
 
-      {king && (
+      {/* Frozen ice overlay (#33) */}
+      {frozen && (
+        <g pointerEvents="none">
+          <circle cx={0} cy={0} r={r * 0.94} fill="rgba(125, 197, 227, 0.26)" />
+          <line
+            x1={-r * 0.5}
+            y1={-r * 0.5}
+            x2={r * 0.5}
+            y2={r * 0.5}
+            stroke="#BCE8FA"
+            strokeWidth={strokeThin * 1.2}
+          />
+          <line
+            x1={r * 0.5}
+            y1={-r * 0.5}
+            x2={-r * 0.5}
+            y2={r * 0.5}
+            stroke="#BCE8FA"
+            strokeWidth={strokeThin * 1.2}
+          />
+        </g>
+      )}
+
+      {/* Armored shield outer ring (#49) */}
+      {armored && (
+        <circle
+          cx={0}
+          cy={0}
+          r={r * 1.08}
+          fill="none"
+          stroke="#B5C0CC"
+          strokeWidth={strokeThin * 1.4}
+          strokeDasharray={`${r * 0.45} ${r * 0.2}`}
+          pointerEvents="none"
+        />
+      )}
+
+      {(king || tempCrown) && (
         <g transform={counterRotateDeg ? `rotate(${counterRotateDeg})` : undefined}>
-          <polygon points={crownPoints} fill={p.crown} />
+          <polygon
+            points={crownPoints}
+            fill={tempCrown && !king ? '#E5B93B' : p.crown}
+          />
           <rect
             x={-cw}
             y={ch * 0.8}
             width={cw * 2}
             height={ch * 0.24}
-            fill={p.crown}
+            fill={tempCrown && !king ? '#E5B93B' : p.crown}
           />
         </g>
       )}

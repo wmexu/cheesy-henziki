@@ -12,6 +12,8 @@ interface PlayerCardProps {
   isEliminated: boolean;
   isSelf: boolean;
   isOnline: boolean;
+  blindClock?: boolean;
+  anonymized?: boolean;
 }
 
 const COLOR_DOT_STYLES: Record<PlayerColor, string> = {
@@ -41,6 +43,8 @@ export function PlayerCard({
   isEliminated,
   isSelf,
   isOnline,
+  blindClock = false,
+  anonymized = false,
 }: PlayerCardProps) {
   const { t } = useI18n();
 
@@ -62,7 +66,7 @@ export function PlayerCard({
             className={`w-3.5 h-3.5 rounded-full border shrink-0 ${COLOR_DOT_STYLES[player.color]}`}
           />
           <span className="text-[13px] font-medium text-[#E6E3DF] truncate">
-            {player.displayName}
+            {anonymized ? '???' : player.displayName}
           </span>
         </div>
 
@@ -96,22 +100,24 @@ export function PlayerCard({
           <span
             className={`w-2.5 h-2.5 rounded-full border ${COLOR_DOT_STYLES[player.color]}`}
           />
-          <span className="font-medium text-[#E6E3DF]">{pieceCount}</span>
+          <span className="font-medium text-[#E6E3DF]">
+            {anonymized ? '—' : pieceCount}
+          </span>
         </div>
 
         {clockMs !== null && (
           <div
             className={`px-2 py-0.5 rounded-[2px] text-[14px] font-semibold tabular-nums border ${
               isActiveTurn && !isEliminated
-                ? isCriticalTime
+                ? !blindClock && isCriticalTime
                   ? 'bg-[#A83B3B] border-[#A83B3B] text-white'
-                  : isLowTime
+                  : !blindClock && isLowTime
                   ? 'bg-[#C99A3B] border-[#C99A3B] text-[#262421]'
                   : 'bg-[#629924] border-[#629924] text-white'
                 : 'bg-[#262421] border-[#45423E] text-[#E6E3DF]'
             }`}
           >
-            {formatClockMs(clockMs)}
+            {blindClock ? '--:--' : formatClockMs(clockMs)}
           </div>
         )}
       </div>

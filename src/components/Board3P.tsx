@@ -2,11 +2,15 @@
 
 import React, { useMemo } from 'react';
 import { getHexGeometry, type Move, type Piece, type Point } from '@/engine';
+import {
+  mapVisualOwner,
+  type BoardEffectOverlays,
+} from './boardEffectsTypes';
 import { CheckerPiece } from './CheckerPiece';
 
 interface Board3PProps {
   board: Record<number, Piece>;
-  rotationDeg: number; // 0 (White bottom), -120 (Black bottom), -240 (Red bottom)
+  rotationDeg: number;
   selectedCellId: number | null;
   targetCellIds: Set<number>;
   captureTargetCellIds: Set<number>;
@@ -15,6 +19,7 @@ interface Board3PProps {
   lastMove: Move | null;
   showHints: boolean;
   interactive: boolean;
+  effects?: BoardEffectOverlays;
   onCellClick: (cellId: number) => void;
 }
 
@@ -27,9 +32,9 @@ function scalePoint(p: Point, factor: number): Point {
 }
 
 const SECTOR_ACCENT: Record<number, string> = {
-  0: '#EFEBE2', // White baseline marker
-  1: '#2E2C2A', // Black baseline marker
-  2: '#9E2A2B', // Red baseline marker
+  0: '#EFEBE2',
+  1: '#2E2C2A',
+  2: '#9E2A2B',
 };
 
 export function Board3P({
@@ -43,6 +48,7 @@ export function Board3P({
   lastMove,
   showHints,
   interactive,
+  effects,
   onCellClick,
 }: Board3PProps) {
   const geom = useMemo(() => getHexGeometry(), []);
@@ -57,12 +63,10 @@ export function Board3P({
     [geom]
   );
 
-  // Baseline colored inlay segments on the wooden frame for each sector
   const baselineBars = useMemo(() => {
     return [0, 1, 2].map((sector) => {
       const bl = scalePoint(geom.hexVertices[(2 * sector) % 6], 1.052);
       const br = scalePoint(geom.hexVertices[(2 * sector + 5) % 6], 1.052);
-      // Trim 18% off ends for a sleek inlay look
       const a: Point = {
         x: bl.x * 0.82 + br.x * 0.18,
         y: bl.y * 0.82 + br.y * 0.18,
@@ -86,9 +90,11 @@ export function Board3P({
   }, [board, geom]);
 
   const lastMoveCells = useMemo(() => {
-    if (!lastMove) return new Set<number>();
+    if (!lastMove || effects?.hideLastMove || effects?.blindMatch) return new Set<number>();
     return new Set<number>([lastMove.from, lastMove.to]);
-  }, [lastMove]);
+  }, [lastMove, effects?.hideLastMove, effects?.blindMatch]);
+
+  const effectiveShowHints = showHints && !effects?.hideLastMove && !effects?.blindMatch;
 
   return (
     <svg
@@ -98,7 +104,6 @@ export function Board3P({
       aria-label="3-Player Hexagonal Draughts Board"
     >
       <g transform={`rotate(${normRot})`}>
-        {/* Wooden hexagonal frame */}
         <polygon
           points={outerHexPts}
           fill="#5C432D"
@@ -113,7 +118,6 @@ export function Board3P({
           strokeWidth={1.8}
         />
 
-        {/* Subtle sector color bars inlaid into the outer wooden rim */}
         {baselineBars.map((bar) => (
           <line
             key={bar.sector}
@@ -128,56 +132,156 @@ export function Board3P({
           />
         ))}
 
-        {/* 96 bilinear 6-kite cells */}
-        {geom.allCells.map((cell) => {
-          const pts = pointsToString(cell.vertices);
-          const isSelected = cell.isDark && selectedCellId === cell.id;
-          const isTarget = cell.isDark && targetCellIds.has(cell.id);
-          const isCaptureTarget = cell.isDark && captureTargetCellIds.has(cell.id);
-          const isLastMove = cell.isDark && lastMoveCells.has(cell.id);
-          const isMovable = cell.isDark && movableCellIds.has(cell.id);
-          const canClick =
-            interactive && cell.isDark && (isMovable || isTarget || isSelected);
+        {/* 96 bilinear cells (shifted slightly during #25 Grid Shift) */}
+        <g transform={effects?.gridShift ? 'translate(6.5, 6.5)' : undefined}>
+          {geom.allCells.map((cell) => {
+            const pts = pointsToString(cell.vertices);
+            const isSelected =
+              cell.isDark &&
+              selectedCellId === cell.id &&
+              !effects?.hideLastMove &&
+              !effects?.blindMatch;
+            const isTarget = cell.isDark && targetCellIds.has(cell.id);
+            const isCaptureTarget = cell.isDark && captureTargetCellIds.has(cell.id);
+            const isLastMove = cell.isDark && lastMoveCells.has(cell.id);
+            const isMovable = cell.isDark && movableCellIds.has(cell.id);
+            const isSinkhole = cell.isDark && Boolean(effects?.sinkholes.has(cell.id));
+            const isMeteor = cell.isDark && Boolean(effects?.meteorCells.has(cell.id));
+            const isPortal = cell.isDark && Boolean(effects?.portalCells.has(cell.id));
+            const isMine = cell.isDark && Boolean(effects?.mineCells.has(cell.id));
+            const isCenterZone =
+              cell.isDark && Boolean(effects?.centerZoneCells.has(cell.id));
+            const canClick =
+              interactive && cell.isDark && (isMovable || isTarget || isSelected);
 
-          return (
-            <g
-              key={cell.key}
-              onClick={cell.isDark && interactive ? () => onCellClick(cell.id) : undefined}
-              className={canClick ? 'cursor-pointer' : undefined}
-            >
-              <polygon
-                points={pts}
-                fill={cell.isDark ? '#9E7853' : '#D7BA95'}
-                stroke="#6E5238"
-                strokeWidth={0.45}
-              />
+            return (
+              <g
+                key={cell.key}
+                onClick={cell.isDark && interactive ? () => onCellClick(cell.id) : undefined}
+                className={canClick ? 'cursor-pointer' : undefined}
+              >
+                <polygon
+                  points={pts}
+                  fill={isSinkhole ? '#1B1917' : cell.isDark ? '#9E7853' : '#D7BA95'}
+                  stroke="#6E5238"
+                  strokeWidth={0.45}
+                />
 
-              {isLastMove && (
-                <polygon points={pts} fill="rgba(201, 154, 59, 0.34)" />
-              )}
+                {isSinkhole && (
+                  <g stroke="#4A4540" strokeWidth={1.2} pointerEvents="none">
+                    <line
+                      x1={cell.vertices[0].x}
+                      y1={cell.vertices[0].y}
+                      x2={cell.vertices[2].x}
+                      y2={cell.vertices[2].y}
+                    />
+                    <line
+                      x1={cell.vertices[1].x}
+                      y1={cell.vertices[1].y}
+                      x2={cell.vertices[3].x}
+                      y2={cell.vertices[3].y}
+                    />
+                  </g>
+                )}
 
-              {isSelected && (
-                <polygon points={pts} fill="rgba(98, 153, 36, 0.45)" />
-              )}
-
-              {isTarget && showHints && (
-                <>
-                  <polygon points={pts} fill="rgba(98, 153, 36, 0.24)" />
-                  <circle
-                    cx={cell.center.x}
-                    cy={cell.center.y}
-                    r={isCaptureTarget ? 4.8 : 3.8}
-                    fill={isCaptureTarget ? 'none' : 'rgba(98, 153, 36, 0.9)'}
-                    stroke={isCaptureTarget ? '#629924' : 'none'}
-                    strokeWidth={isCaptureTarget ? 2.2 : 0}
+                {isCenterZone && effects?.centerZoneKind && (
+                  <polygon
+                    points={pts}
+                    fill={
+                      effects.centerZoneKind === 'quarantine'
+                        ? 'rgba(168, 59, 59, 0.28)'
+                        : 'rgba(201, 154, 59, 0.24)'
+                    }
+                    stroke={
+                      effects.centerZoneKind === 'quarantine' ? '#A83B3B' : '#C99A3B'
+                    }
+                    strokeWidth={1.3}
+                    strokeDasharray="3 2"
+                    pointerEvents="none"
                   />
-                </>
-              )}
-            </g>
-          );
-        })}
+                )}
 
-        {/* Decorative inlaid Y-shaped wooden seam separating the 3 sectors (per reference #2) */}
+                {isLastMove && (
+                  <polygon points={pts} fill="rgba(201, 154, 59, 0.34)" />
+                )}
+
+                {isSelected && (
+                  <polygon points={pts} fill="rgba(98, 153, 36, 0.45)" />
+                )}
+
+                {isPortal && (
+                  <g pointerEvents="none">
+                    <circle
+                      cx={cell.center.x}
+                      cy={cell.center.y}
+                      r={7.5}
+                      fill="rgba(126, 158, 232, 0.25)"
+                      stroke="#7E9EE8"
+                      strokeWidth={1.6}
+                      strokeDasharray="3 2"
+                    />
+                    <circle
+                      cx={cell.center.x}
+                      cy={cell.center.y}
+                      r={3.5}
+                      fill="none"
+                      stroke="#B4C8F5"
+                      strokeWidth={1.1}
+                    />
+                  </g>
+                )}
+
+                {isMine && (
+                  <g pointerEvents="none">
+                    <circle
+                      cx={cell.center.x}
+                      cy={cell.center.y}
+                      r={5.8}
+                      fill="#2B2926"
+                      stroke="#A83B3B"
+                      strokeWidth={1.6}
+                    />
+                    <circle cx={cell.center.x} cy={cell.center.y} r={2} fill="#C94A3B" />
+                  </g>
+                )}
+
+                {isMeteor && (
+                  <g stroke="#C94A3B" strokeWidth={1.4} fill="none" pointerEvents="none">
+                    <circle cx={cell.center.x} cy={cell.center.y} r={8.5} />
+                    <line
+                      x1={cell.center.x - 11}
+                      y1={cell.center.y}
+                      x2={cell.center.x + 11}
+                      y2={cell.center.y}
+                    />
+                    <line
+                      x1={cell.center.x}
+                      y1={cell.center.y - 11}
+                      x2={cell.center.x}
+                      y2={cell.center.y + 11}
+                    />
+                  </g>
+                )}
+
+                {isTarget && effectiveShowHints && (
+                  <>
+                    <polygon points={pts} fill="rgba(98, 153, 36, 0.24)" />
+                    <circle
+                      cx={cell.center.x}
+                      cy={cell.center.y}
+                      r={isCaptureTarget ? 4.8 : 3.8}
+                      fill={isCaptureTarget ? 'none' : 'rgba(98, 153, 36, 0.9)'}
+                      stroke={isCaptureTarget ? '#629924' : 'none'}
+                      strokeWidth={isCaptureTarget ? 2.2 : 0}
+                    />
+                  </>
+                )}
+              </g>
+            );
+          })}
+        </g>
+
+        {/* Decorative inlaid Y-seam */}
         {geom.seamEndpoints.map((end, idx) => (
           <g key={idx} pointerEvents="none">
             <line
@@ -201,7 +305,6 @@ export function Board3P({
           </g>
         ))}
 
-        {/* Clean center rosette hub at O = (0, 0) */}
         <circle
           cx={0}
           cy={0}
@@ -212,11 +315,57 @@ export function Board3P({
           pointerEvents="none"
         />
 
-        {/* Pieces layer (stable IDs for smooth 140ms glides) */}
+        {/* #6 Mirage phantom pieces */}
+        {effects?.miragePieces.map((mp) => {
+          const cell = geom.darkCells[mp.cellId];
+          if (!cell || board[mp.cellId]) return null;
+          return (
+            <g
+              key={`mirage-${mp.cellId}`}
+              style={{
+                transform: `translate(${cell.center.x}px, ${cell.center.y}px)`,
+              }}
+              className="cursor-pointer"
+              onClick={(e) => {
+                e.stopPropagation();
+                effects.onDismissMirage?.(mp.cellId);
+              }}
+            >
+              <CheckerPiece
+                owner={mapVisualOwner(mp.owner, '3p', Boolean(effects.colorSwap))}
+                king={
+                  effects.blindMatch
+                    ? false
+                    : effects.falseCrowns
+                    ? true
+                    : mp.king
+                }
+                radius={geom.uniformPieceRadius}
+                counterRotateDeg={-normRot}
+                camouflage={effects.camouflage}
+              />
+            </g>
+          );
+        })}
+
+        {/* Real pieces layer */}
         {pieceEntries.map(({ cellId, piece, cell }) => {
-          const isSelected = selectedCellId === cellId;
+          const isSelected =
+            selectedCellId === cellId && !effects?.hideLastMove && !effects?.blindMatch;
           const isDimmed = pendingCapturedIds.has(cellId);
           const isMovable = interactive && movableCellIds.has(cellId);
+          const visualOwner = mapVisualOwner(
+            piece.owner,
+            '3p',
+            Boolean(effects?.colorSwap)
+          );
+          const showKing = effects?.blindMatch
+            ? false
+            : effects?.falseCrowns
+            ? true
+            : piece.king;
+          const showTempCrown =
+            !effects?.blindMatch && Boolean(effects?.tempCrownPieceIds.has(piece.id));
 
           return (
             <g
@@ -228,13 +377,30 @@ export function Board3P({
               onClick={interactive ? () => onCellClick(cellId) : undefined}
             >
               <CheckerPiece
-                owner={piece.owner}
-                king={piece.king}
+                owner={visualOwner}
+                king={showKing}
                 radius={geom.uniformPieceRadius}
                 counterRotateDeg={-normRot}
                 dimmed={isDimmed}
                 selected={isSelected}
+                camouflage={Boolean(effects?.camouflage)}
+                frozen={Boolean(effects?.frozenPieceIds.has(piece.id))}
+                armored={Boolean(effects?.armoredPieceIds.has(piece.id))}
+                tempCrown={showTempCrown}
               />
+
+              {/* #10 Double Vision translucent offset clone */}
+              {effects?.doubleVision && (
+                <g transform="translate(6, 3)" opacity={0.42} pointerEvents="none">
+                  <CheckerPiece
+                    owner={visualOwner}
+                    king={showKing}
+                    radius={geom.uniformPieceRadius}
+                    counterRotateDeg={-normRot}
+                    camouflage={Boolean(effects?.camouflage)}
+                  />
+                </g>
+              )}
             </g>
           );
         })}

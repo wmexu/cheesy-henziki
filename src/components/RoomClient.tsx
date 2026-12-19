@@ -285,12 +285,33 @@ export function RoomClient({ code }: RoomClientProps) {
 
   const handleGameAction = useCallback(
     async (
-      type: 'resign' | 'offer_draw' | 'accept_draw' | 'decline_draw' | 'claim_timeout'
+      type:
+        | 'resign'
+        | 'offer_draw'
+        | 'accept_draw'
+        | 'decline_draw'
+        | 'claim_timeout'
+        | 'claim_blitz'
     ) => {
       const res = await fetch(`/api/rooms/${code}/action`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ playerId, type }),
+      });
+      const data = await res.json();
+      if (data?.room) {
+        syncRoom(data.room, data.serverNow);
+      }
+    },
+    [code, playerId, syncRoom]
+  );
+
+  const handlePlayCard = useCallback(
+    async (instanceId: string) => {
+      const res = await fetch(`/api/rooms/${code}/card`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ playerId, instanceId }),
       });
       const data = await res.json();
       if (data?.room) {
@@ -462,6 +483,7 @@ export function RoomClient({ code }: RoomClientProps) {
           onlineIds={onlineIds}
           serverClockOffsetMs={serverClockOffsetMs}
           onMove={handleMove}
+          onPlayCard={handlePlayCard}
           onGameAction={handleGameAction}
           onRematch={() => handleSettingsAction({ action: 'rematch' })}
           onSendChat={handleSendChat}

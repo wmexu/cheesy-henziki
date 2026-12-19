@@ -342,6 +342,18 @@ export function WaitingRoom({
                 {room.settings.chatEnabled ? t.on : t.off}
               </dd>
             </div>
+            <div>
+              <dt className="text-[11px] text-[#9E9A94]">{t.disasterCardsLabel}</dt>
+              <dd className="text-[#E6E3DF] font-medium">
+                {room.settings.disasterCardsEnabled !== false ? t.on : t.off}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-[11px] text-[#9E9A94]">{t.musicLabel}</dt>
+              <dd className="text-[#E6E3DF] font-medium">
+                {room.settings.musicEnabled !== false ? t.on : t.off}
+              </dd>
+            </div>
           </dl>
         </section>
 

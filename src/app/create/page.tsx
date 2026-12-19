@@ -8,6 +8,8 @@ import {
   type RoomSettings,
   type TimeControlId,
 } from '@/engine';
+import { MUSIC_CATALOG } from '@/lib/musicCatalog';
+import { interpolate } from '@/i18n/translations';
 import { Icon } from '@/components/Icon';
 import { TopBar } from '@/components/TopBar';
 import { useI18n } from '@/i18n/I18nProvider';
@@ -57,6 +59,20 @@ export default function CreateLobbyPage() {
 
   const update = <K extends keyof RoomSettings>(key: K, value: RoomSettings[K]) => {
     setSettings((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const musicQueue = settings.musicQueue ?? [];
+  const handleQueueChange = (slotIdx: number, rawVal: string) => {
+    const next = [...musicQueue];
+    if (rawVal === 'random') {
+      // Setting a slot back to Random trims this slot and any trailing slots cleanly
+      next.splice(slotIdx);
+    } else {
+      const trackNum = Number(rawVal);
+      if (!Number.isInteger(trackNum)) return;
+      next[slotIdx] = trackNum;
+    }
+    update('musicQueue', next);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -378,6 +394,81 @@ export default function CreateLobbyPage() {
                 </SegmentButton>
               </div>
             </div>
+
+            {/* Disaster Cards toggle */}
+            <div className="grid grid-cols-1 sm:grid-cols-[200px_1fr] gap-2 sm:items-center">
+              <span className="text-[13px] text-[#E6E3DF]">{t.disasterCardsLabel}</span>
+              <div className="flex flex-wrap gap-2">
+                <SegmentButton
+                  active={settings.disasterCardsEnabled !== false}
+                  onClick={() => update('disasterCardsEnabled', true)}
+                >
+                  {t.on}
+                </SegmentButton>
+                <SegmentButton
+                  active={settings.disasterCardsEnabled === false}
+                  onClick={() => update('disasterCardsEnabled', false)}
+                >
+                  {t.off}
+                </SegmentButton>
+              </div>
+            </div>
+
+            {/* Background Music toggle + cascading Material 3 track queue dropdowns (1..45) */}
+            <div className="grid grid-cols-1 sm:grid-cols-[200px_1fr] gap-2 sm:items-center">
+              <span className="text-[13px] text-[#E6E3DF]">{t.musicLabel}</span>
+              <div className="flex flex-wrap gap-2">
+                <SegmentButton
+                  active={settings.musicEnabled !== false}
+                  onClick={() => update('musicEnabled', true)}
+                >
+                  {t.on}
+                </SegmentButton>
+                <SegmentButton
+                  active={settings.musicEnabled === false}
+                  onClick={() => update('musicEnabled', false)}
+                >
+                  {t.off}
+                </SegmentButton>
+              </div>
+            </div>
+
+            {settings.musicEnabled !== false && (
+              <div className="grid grid-cols-1 sm:grid-cols-[200px_1fr] gap-2 sm:items-start">
+                <span className="text-[13px] text-[#9E9A94] pt-1.5">
+                  {t.musicQueueLabel}
+                </span>
+                <div className="space-y-2">
+                  {Array.from({ length: Math.min(musicQueue.length + 1, 10) }).map(
+                    (_, slotIdx) => {
+                      const chosenNum = musicQueue[slotIdx];
+                      const usedBefore = new Set(musicQueue.slice(0, slotIdx));
+                      return (
+                        <div key={slotIdx} className="flex items-center gap-2">
+                          <span className="text-[12px] text-[#9E9A94] tabular-nums w-16 shrink-0">
+                            {interpolate(t.musicTrackSlot, { n: slotIdx + 1 })}
+                          </span>
+                          <select
+                            value={chosenNum !== undefined ? String(chosenNum) : 'random'}
+                            onChange={(e) => handleQueueChange(slotIdx, e.target.value)}
+                            className="flex-1 min-w-0 h-8 px-2.5 text-[13px] bg-[#3C3935] text-[#E6E3DF] border border-[#45423E] rounded-[2px] focus:outline-none focus:border-[#629924] cursor-pointer"
+                          >
+                            <option value="random">{t.musicRandom}</option>
+                            {MUSIC_CATALOG.filter(
+                              (tr) => !usedBefore.has(tr.num) || tr.num === chosenNum
+                            ).map((tr) => (
+                              <option key={tr.num} value={String(tr.num)}>
+                                {tr.num}. {tr.title}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      );
+                    }
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Submit footer */}

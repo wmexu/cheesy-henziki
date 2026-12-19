@@ -1,16 +1,34 @@
-import { getBoardGraph } from './boardGraph';
-import { formatMoveNotation, getLegalMoves, movesMatch } from './rules';
+import {
+  getBoardGraph,
+  getCellProgress,
+  isPromotionCell,
+} from './boardGraph';
+import { drawRandomCardId, getDisasterCardDef } from './cards';
+import {
+  extractCardModifiers,
+  formatMoveNotation,
+  getLegalMovesForState,
+  movesMatch,
+} from './rules';
 import {
   COLOR_BY_SECTOR,
   TIME_CONTROLS,
+  type ActivePhysicalEffect,
+  type ActiveVisualEffect,
+  type DisasterCardsState,
   type EngineEvent,
   type GameMode,
   type GameState,
+  type MiragePiece,
   type Move,
   type Piece,
   type PlayerColor,
   type RoomSettings,
 } from './types';
+import { buildSyncedPlaylistOrder } from '../lib/musicCatalog';
+
+const MAX_HAND_SIZE = 5;
+const BLITZ_TURN_LIMIT_MS = 7000;
 
 function cloneBoard(board: Record<number, Piece>): Record<number, Piece> {
   const copy: Record<number, Piece> = {};
@@ -22,6 +40,57 @@ function cloneBoard(board: Record<number, Piece>): Record<number, Piece> {
     }
   }
   return copy;
+}
+
+function cloneCards(cards: DisasterCardsState): DisasterCardsState {
+  return {
+    ...cards,
+    hands: {
+      white: cards.hands.white.map((c) => ({ ...c })),
+      black: cards.hands.black.map((c) => ({ ...c })),
+      red: cards.hands.red.map((c) => ({ ...c })),
+    },
+    activeVisual: cards.activeVisual.map((v) => ({
+      ...v,
+      miragePieces: v.miragePieces ? v.miragePieces.map((m) => ({ ...m })) : undefined,
+    })),
+    activePhysical: cards.activePhysical.map((p) => ({
+      ...p,
+      cells: p.cells ? [...p.cells] : undefined,
+      pieceIds: p.pieceIds ? [...p.pieceIds] : undefined,
+      remainingPlayers: p.remainingPlayers ? [...p.remainingPlayers] : undefined,
+    })),
+    lastActivation: cards.lastActivation ? { ...cards.lastActivation } : null,
+  };
+}
+
+function createInitialCardsState(enabled: boolean): DisasterCardsState {
+  return {
+    enabled,
+    completedRounds: 0,
+    roundMovesInCycle: 0,
+    hands: { white: [], black: [], red: [] },
+    activeVisual: [],
+    activePhysical: [],
+    turnDeadlineAt: null,
+    doubleStepBonusRemaining: 0,
+    lastActivation: null,
+    nextInstanceSeq: 1,
+  };
+}
+
+function pickRandomItems<T>(
+  items: T[],
+  count: number,
+  rng: () => number
+): T[] {
+  const pool = [...items];
+  const picked: T[] = [];
+  while (pool.length > 0 && picked.length < count) {
+    const idx = Math.floor(rng() * pool.length);
+    picked.push(pool.splice(idx, 1)[0]);
+  }
+  return picked;
 }
 
 export function createInitialBoard(mode: GameMode): Record<number, Piece> {
@@ -67,12 +136,15 @@ export function getTurnOrder(settings: RoomSettings): PlayerColor[] {
 
 export function createInitialGameState(
   settings: RoomSettings,
-  now = Date.now()
+  now = Date.now(),
+  rng: () => number = Math.random
 ): GameState {
   const turnOrder = getTurnOrder(settings);
   const initialBoard = createInitialBoard(settings.mode);
   const tc = TIME_CONTROLS[settings.timeControl];
   const hasClock = settings.timeControl !== 'none' && tc.initialMs > 0;
+  const cardsEnabled = settings.disasterCardsEnabled !== false;
+  const musicEnabled = settings.musicEnabled !== false;
 
   const clocksMs: Record<PlayerColor, number> | null = hasClock
     ? {
@@ -102,6 +174,14 @@ export function createInitialGameState(
     winner: null,
     endReason: null,
     lastMove: null,
+    cards: createInitialCardsState(cardsEnabled),
+    music: {
+      enabled: musicEnabled,
+      startedAt: now,
+      playlistOrder: musicEnabled
+        ? buildSyncedPlaylistOrder(settings.musicQueue ?? [], rng)
+        : [],
+    },
   };
 }
 
@@ -175,6 +255,14 @@ function getNextActiveColor(
   return null;
 }
 
+function getFirstActiveColor(
+  turnOrder: PlayerColor[],
+  activePlayers: PlayerColor[]
+): PlayerColor | null {
+  const activeSet = new Set(activePlayers);
+  return turnOrder.find((c) => activeSet.has(c)) ?? null;
+}
+
 function applyResignPiecePolicy(
   board: Record<number, Piece>,
   color: PlayerColor,
@@ -199,9 +287,128 @@ export interface StateTransitionResult {
   events: EngineEvent[];
 }
 
+function pruneAndProcessRoundEffects(
+  state: GameState,
+  now: number,
+  events: EngineEvent[],
+  rng: () => number
+): GameState {
+  if (!state.cards) return state;
+  const cards = cloneCards(state.cards);
+  const nextBoard = cloneBoard(state.board);
+
+  // Prune expired visual effects
+  cards.activeVisual = cards.activeVisual.filter((v) => v.expiresAt > now);
+
+  // Process Meteor (#32) impacts triggered at completedRounds
+  const remainingPhysical: ActivePhysicalEffect[] = [];
+  for (const eff of cards.activePhysical) {
+    if (
+      eff.cardId === 32 &&
+      !eff.triggered &&
+      eff.triggerAtRound !== undefined &&
+      cards.completedRounds >= eff.triggerAtRound
+    ) {
+      for (const cellId of eff.cells ?? []) {
+        if (nextBoard[cellId]) {
+          delete nextBoard[cellId];
+          events.push({ type: 'meteor_hit', cardId: 32 });
+        }
+      }
+      continue; // Meteor resolves and disappears
+    }
+
+    if (eff.expiresAtRound <= cards.completedRounds) {
+      continue;
+    }
+    if (eff.cardId === 38 && eff.remainingPlayers && eff.remainingPlayers.length === 0) {
+      continue;
+    }
+    remainingPhysical.push(eff);
+  }
+  cards.activePhysical = remainingPhysical;
+
+  // Update Blitz Rush (#45) deadline
+  const hasBlitz = cards.activePhysical.some((e) => e.cardId === 45);
+  cards.turnDeadlineAt = hasBlitz ? now + BLITZ_TURN_LIMIT_MS : null;
+
+  // Every 3 full rounds (when returning to the first active player), deal 1 disaster card to each active player!
+  if (
+    cards.enabled &&
+    cards.completedRounds > 0 &&
+    cards.completedRounds % 3 === 0 &&
+    cards.roundMovesInCycle === 0
+  ) {
+    const hasClock = Boolean(state.clocksMs);
+    let dealtAny = false;
+    for (const color of state.activePlayers) {
+      if (cards.hands[color].length < MAX_HAND_SIZE) {
+        const cardId = drawRandomCardId(
+          state.mode,
+          nextBoard,
+          state.activePlayers,
+          hasClock,
+          rng
+        );
+        cards.hands[color].push({
+          instanceId: `c_${cards.nextInstanceSeq++}`,
+          cardId,
+          dealtAtRound: cards.completedRounds,
+        });
+        dealtAny = true;
+      }
+    }
+    if (dealtAny) {
+      events.push({ type: 'cards_dealt' });
+    }
+  }
+
+  return {
+    ...state,
+    board: nextBoard,
+    cards,
+  };
+}
+
+function checkZeroPieceEliminations(
+  draft: GameState,
+  events: EngineEvent[]
+): GameState {
+  const counts = countPiecesByColor(draft.board);
+  const isGiveaway = draft.settings.variant === 'giveaway';
+
+  if (isGiveaway) {
+    for (const c of draft.activePlayers) {
+      if (counts[c] === 0) {
+        events.push({ type: 'winner', color: c, reason: 'giveaway_win' });
+        return {
+          ...draft,
+          finished: true,
+          winner: c,
+          endReason: 'giveaway_win',
+        };
+      }
+    }
+    return draft;
+  }
+
+  const newlyEliminated = draft.activePlayers.filter((c) => counts[c] === 0);
+  if (newlyEliminated.length === 0) return draft;
+
+  const nextActive = draft.activePlayers.filter((c) => !newlyEliminated.includes(c));
+  const nextEliminated = [...draft.eliminatedPlayers, ...newlyEliminated];
+  for (const el of newlyEliminated) {
+    events.push({ type: 'eliminated', color: el, reason: 'elimination' });
+  }
+  return {
+    ...draft,
+    activePlayers: nextActive,
+    eliminatedPlayers: nextEliminated,
+  };
+}
+
 /**
  * Checks whether the active player's clock has expired at `now`.
- * If expired, applies timeout loss/elimination authoritatively.
  */
 export function checkAndApplyTimeout(
   state: GameState,
@@ -250,7 +457,6 @@ export function checkAndApplyTimeout(
     };
   }
 
-  // 3-player timeout: eliminate timed-out player and apply 3p piece policy
   applyResignPiecePolicy(nextBoard, timedOutColor, state.settings);
   events.push({ type: 'eliminated', color: timedOutColor, reason: 'timeout' });
 
@@ -266,21 +472,56 @@ export function checkAndApplyTimeout(
     },
     timedOutColor,
     events,
-    'timeout'
+    'timeout',
+    now
   );
 
   return { timedOut: true, result: finalized };
+}
+
+/**
+ * Checks whether Blitz Rush (#45, 7-second turn cap) has expired.
+ * If expired, server automatically executes a random legal move (no defeat!).
+ */
+export function checkAndApplyBlitzAutoMove(
+  state: GameState,
+  now = Date.now(),
+  rng: () => number = Math.random
+): { autoMoved: boolean; result: StateTransitionResult } {
+  if (
+    state.finished ||
+    !state.cards?.turnDeadlineAt ||
+    now < state.cards.turnDeadlineAt
+  ) {
+    return { autoMoved: false, result: { state, events: [] } };
+  }
+
+  const legal = getLegalMovesForState(state, state.currentTurn);
+  if (legal.length === 0) {
+    return { autoMoved: false, result: { state, events: [] } };
+  }
+
+  const chosen = legal[Math.floor(rng() * legal.length)];
+  return {
+    autoMoved: true,
+    result: applyMove(state, state.currentTurn, chosen, now, rng),
+  };
 }
 
 function advanceAfterElimination(
   draft: GameState,
   referenceTurn: PlayerColor,
   events: EngineEvent[],
-  eliminationReason: 'elimination' | 'no_moves' | 'resign' | 'timeout'
+  eliminationReason: 'elimination' | 'no_moves' | 'resign' | 'timeout',
+  now = Date.now(),
+  rng: () => number = Math.random
 ): StateTransitionResult {
   const isGiveaway = draft.settings.variant === 'giveaway';
 
-  // In 3p first_eliminated (standard variants), end immediately by piece count
+  if (draft.finished) {
+    return { state: draft, events };
+  }
+
   if (
     draft.mode === '3p' &&
     !isGiveaway &&
@@ -304,7 +545,6 @@ function advanceAfterElimination(
     };
   }
 
-  // Only 1 active player remaining -> winner!
   if (draft.activePlayers.length <= 1) {
     const winner = draft.activePlayers[0] ?? null;
     if (winner) {
@@ -323,20 +563,73 @@ function advanceAfterElimination(
     };
   }
 
-  // Find next active player who actually has legal moves
   let searchAfter = referenceTurn;
   let currentActive = [...draft.activePlayers];
   let currentEliminated = [...draft.eliminatedPlayers];
+  let workingDraft = draft;
 
   for (let guard = 0; guard < draft.turnOrder.length; guard++) {
     const nextTurn = getNextActiveColor(draft.turnOrder, currentActive, searchAfter);
     if (!nextTurn) break;
 
-    const legal = getLegalMoves(draft.mode, draft.board, nextTurn, draft.settings);
+    const firstActive = getFirstActiveColor(draft.turnOrder, currentActive);
+    const wrappedToFirst =
+      nextTurn === firstActive &&
+      workingDraft.cards !== undefined &&
+      workingDraft.cards.roundMovesInCycle > 0;
+
+    if (wrappedToFirst && workingDraft.cards) {
+      const nextCards = cloneCards(workingDraft.cards);
+      nextCards.completedRounds += 1;
+      nextCards.roundMovesInCycle = 0;
+      workingDraft = pruneAndProcessRoundEffects(
+        {
+          ...workingDraft,
+          activePlayers: currentActive,
+          eliminatedPlayers: currentEliminated,
+          cards: nextCards,
+        },
+        now,
+        events,
+        rng
+      );
+      // Meteor impact may have eliminated someone!
+      workingDraft = checkZeroPieceEliminations(workingDraft, events);
+      currentActive = [...workingDraft.activePlayers];
+      currentEliminated = [...workingDraft.eliminatedPlayers];
+      if (workingDraft.finished) {
+        return { state: workingDraft, events };
+      }
+      if (currentActive.length <= 1) {
+        const winner = currentActive[0] ?? null;
+        if (winner) events.push({ type: 'winner', color: winner, reason: 'elimination' });
+        else events.push({ type: 'draw', reason: 'elimination' });
+        return {
+          state: { ...workingDraft, finished: true, winner, endReason: 'elimination' },
+          events,
+        };
+      }
+      if (!currentActive.includes(nextTurn)) {
+        searchAfter = nextTurn;
+        continue;
+      }
+    } else if (workingDraft.cards) {
+      // Refresh Blitz deadline on normal turn advance
+      const hasBlitz = workingDraft.cards.activePhysical.some((e) => e.cardId === 45);
+      workingDraft = {
+        ...workingDraft,
+        cards: {
+          ...workingDraft.cards,
+          turnDeadlineAt: hasBlitz ? now + BLITZ_TURN_LIMIT_MS : null,
+        },
+      };
+    }
+
+    const legal = getLegalMovesForState(workingDraft, nextTurn);
     if (legal.length > 0) {
       return {
         state: {
-          ...draft,
+          ...workingDraft,
           activePlayers: currentActive,
           eliminatedPlayers: currentEliminated,
           currentTurn: nextTurn,
@@ -345,12 +638,11 @@ function advanceAfterElimination(
       };
     }
 
-    // nextTurn has 0 legal moves!
     if (isGiveaway) {
       events.push({ type: 'winner', color: nextTurn, reason: 'giveaway_win' });
       return {
         state: {
-          ...draft,
+          ...workingDraft,
           activePlayers: currentActive,
           eliminatedPlayers: currentEliminated,
           currentTurn: nextTurn,
@@ -362,7 +654,6 @@ function advanceAfterElimination(
       };
     }
 
-    // Standard variant: player with 0 legal moves is eliminated!
     currentActive = currentActive.filter((c) => c !== nextTurn);
     currentEliminated = [...currentEliminated, nextTurn];
     events.push({ type: 'eliminated', color: nextTurn, reason: 'no_moves' });
@@ -371,7 +662,7 @@ function advanceAfterElimination(
       draft.mode === '3p' &&
       draft.settings.winCondition === 'first_eliminated'
     ) {
-      const winner = resolveFirstEliminatedWinner(draft.board, currentActive);
+      const winner = resolveFirstEliminatedWinner(workingDraft.board, currentActive);
       if (winner) {
         events.push({ type: 'winner', color: winner, reason: 'first_eliminated_count' });
       } else {
@@ -379,7 +670,7 @@ function advanceAfterElimination(
       }
       return {
         state: {
-          ...draft,
+          ...workingDraft,
           activePlayers: currentActive,
           eliminatedPlayers: currentEliminated,
           finished: true,
@@ -399,7 +690,7 @@ function advanceAfterElimination(
       }
       return {
         state: {
-          ...draft,
+          ...workingDraft,
           activePlayers: currentActive,
           eliminatedPlayers: currentEliminated,
           finished: true,
@@ -416,7 +707,7 @@ function advanceAfterElimination(
   events.push({ type: 'draw', reason: 'no_moves' });
   return {
     state: {
-      ...draft,
+      ...workingDraft,
       activePlayers: currentActive,
       eliminatedPlayers: currentEliminated,
       finished: true,
@@ -427,16 +718,12 @@ function advanceAfterElimination(
   };
 }
 
-/**
- * Validates and applies a player's move deterministically.
- * Updates clocks using `now`, executes captures & promotions, detects eliminations
- * and win/draw conditions, and returns the immutable next GameState + engine events.
- */
 export function applyMove(
   state: GameState,
   playerColor: PlayerColor,
   requestedMove: Move,
-  now = Date.now()
+  now = Date.now(),
+  rng: () => number = Math.random
 ): StateTransitionResult {
   if (state.finished) {
     throw new Error('Game is already finished');
@@ -445,14 +732,12 @@ export function applyMove(
     throw new Error(`Not ${playerColor}'s turn (current: ${state.currentTurn})`);
   }
 
-  // First check clock expiration
   const timeoutCheck = checkAndApplyTimeout(state, now);
   if (timeoutCheck.timedOut) {
     return timeoutCheck.result;
   }
 
-  // Authoritatively verify move legality
-  const legalMoves = getLegalMoves(state.mode, state.board, playerColor, state.settings);
+  const legalMoves = getLegalMovesForState(state, playerColor);
   const matched = legalMoves.find((m) => movesMatch(m, requestedMove));
   if (!matched) {
     throw new Error('Illegal move');
@@ -468,20 +753,59 @@ export function applyMove(
   const wasKing = movingPiece.king;
   delete nextBoard[matched.from];
 
-  // Turkish strike removal: remove all captured pieces ONLY after the entire move completes
   for (const capId of matched.captures) {
     delete nextBoard[capId];
   }
 
-  const becomesKing = wasKing || matched.promoted;
-  nextBoard[matched.to] = {
-    id: movingPiece.id,
-    owner: playerColor,
-    king: becomesKing,
-  };
+  let finalCell = matched.to;
+  let becomesKing = wasKing || matched.promoted;
 
-  if (!wasKing && becomesKing) {
-    events.push({ type: 'promoted', color: playerColor });
+  const nextCards = state.cards ? cloneCards(state.cards) : undefined;
+  let survivedMove = true;
+
+  // Card #44 Portal: ending a move on one portal cell teleports immediately to the paired cell (if empty)
+  if (nextCards) {
+    const mods = extractCardModifiers(state, playerColor);
+    for (const eff of nextCards.activePhysical) {
+      if (eff.cardId === 44 && eff.cells && eff.cells.length === 2) {
+        const [pA, pB] = eff.cells;
+        if (finalCell === pA && !nextBoard[pB] && !mods.sinkholes.has(pB)) {
+          finalCell = pB;
+          break;
+        } else if (finalCell === pB && !nextBoard[pA] && !mods.sinkholes.has(pA)) {
+          finalCell = pA;
+          break;
+        }
+      }
+    }
+    const graph = getBoardGraph(state.mode);
+    if (!becomesKing && isPromotionCell(state.mode, playerColor, graph.cells[finalCell])) {
+      becomesKing = true;
+    }
+
+    // Card #46 Landmine: landing on a mine destroys the piece AND removes the mine!
+    for (const eff of nextCards.activePhysical) {
+      if (eff.cardId === 46 && eff.cells && eff.cells.includes(finalCell)) {
+        eff.cells = eff.cells.filter((c) => c !== finalCell);
+        survivedMove = false;
+        events.push({ type: 'mine_hit', color: playerColor, cardId: 46 });
+        break;
+      }
+    }
+    nextCards.activePhysical = nextCards.activePhysical.filter(
+      (e) => !(e.cardId === 46 && (!e.cells || e.cells.length === 0))
+    );
+  }
+
+  if (survivedMove) {
+    nextBoard[finalCell] = {
+      id: movingPiece.id,
+      owner: playerColor,
+      king: becomesKing,
+    };
+    if (!wasKing && becomesKing) {
+      events.push({ type: 'promoted', color: playerColor });
+    }
   }
 
   // Update server clock
@@ -499,83 +823,88 @@ export function applyMove(
   const isQuietKingMove = wasKing && matched.captures.length === 0;
   const nextQuietKingPlies = isQuietKingMove ? state.quietKingPlies + 1 : 0;
 
-  const notation = formatMoveNotation(state.mode, matched);
+  const appliedMove: Move = {
+    ...matched,
+    to: finalCell,
+    promoted: !wasKing && becomesKing,
+  };
+  const notation = formatMoveNotation(state.mode, appliedMove);
   const nextHistory = [
     ...state.history,
     {
       ply: state.history.length + 1,
       player: playerColor,
-      move: matched,
+      move: appliedMove,
       notation,
       timestamp: now,
       boardAfter: cloneBoard(nextBoard),
     },
   ];
 
-  // Check if any active player now has 0 pieces
-  const counts = countPiecesByColor(nextBoard);
-  const isGiveaway = state.settings.variant === 'giveaway';
-  let nextActive = [...state.activePlayers];
-  let nextEliminated = [...state.eliminatedPlayers];
+  // Check Card #48 Double Step: 2 consecutive quiet moves per turn; any capture ends turn normally
+  let stayOnSamePlayer = false;
+  if (nextCards) {
+    const hasDoubleStep = nextCards.activePhysical.some((e) => e.cardId === 48);
+    if (
+      hasDoubleStep &&
+      matched.captures.length === 0 &&
+      nextCards.doubleStepBonusRemaining === 0 &&
+      survivedMove
+    ) {
+      // Check if player still has at least 1 legal move for step 2
+      const tempState: GameState = {
+        ...state,
+        board: nextBoard,
+        cards: nextCards,
+      };
+      if (getLegalMovesForState(tempState, playerColor).length > 0) {
+        stayOnSamePlayer = true;
+        nextCards.doubleStepBonusRemaining = 1;
+        const hasBlitz = nextCards.activePhysical.some((e) => e.cardId === 45);
+        nextCards.turnDeadlineAt = hasBlitz ? now + BLITZ_TURN_LIMIT_MS : null;
+      }
+    } else {
+      nextCards.doubleStepBonusRemaining = 0;
+    }
 
-  // In Giveaway, if the mover or an opponent reached 0 pieces, that player WINS!
-  if (isGiveaway) {
-    for (const c of state.activePlayers) {
-      if (counts[c] === 0) {
-        events.push({ type: 'winner', color: c, reason: 'giveaway_win' });
-        return {
-          state: {
-            ...state,
-            board: nextBoard,
-            clocksMs: nextClocks,
-            lastMoveAt: nextClocks ? now : null,
-            quietKingPlies: nextQuietKingPlies,
-            capturedBy: nextCapturedBy,
-            drawOffer: null,
-            history: nextHistory,
-            lastMove: matched,
-            finished: true,
-            winner: c,
-            endReason: 'giveaway_win',
-          },
-          events,
-        };
+    if (!stayOnSamePlayer) {
+      nextCards.roundMovesInCycle += 1;
+      // Consume #38 Temp Crown for this player once their turn ends
+      for (const eff of nextCards.activePhysical) {
+        if (eff.cardId === 38 && eff.remainingPlayers) {
+          eff.remainingPlayers = eff.remainingPlayers.filter((c) => c !== playerColor);
+        }
       }
-    }
-  } else {
-    // Standard Russian / English: any active player with 0 pieces is eliminated
-    const newlyEliminated: PlayerColor[] = [];
-    for (const c of nextActive) {
-      if (counts[c] === 0) {
-        newlyEliminated.push(c);
-      }
-    }
-    if (newlyEliminated.length > 0) {
-      nextActive = nextActive.filter((c) => !newlyEliminated.includes(c));
-      nextEliminated = [...nextEliminated, ...newlyEliminated];
-      for (const el of newlyEliminated) {
-        events.push({ type: 'eliminated', color: el, reason: 'elimination' });
-      }
+      nextCards.activePhysical = nextCards.activePhysical.filter(
+        (e) => !(e.cardId === 38 && e.remainingPlayers && e.remainingPlayers.length === 0)
+      );
     }
   }
 
-  // Check automatic draw by prolonged quiet king moves (30 full moves per active player)
-  const drawLimitPlies = 30 * Math.max(2, nextActive.length);
-  if (nextQuietKingPlies >= drawLimitPlies && nextActive.length >= 2) {
+  let draft: GameState = {
+    ...state,
+    board: nextBoard,
+    clocksMs: nextClocks,
+    lastMoveAt: nextClocks ? now : null,
+    quietKingPlies: nextQuietKingPlies,
+    capturedBy: nextCapturedBy,
+    drawOffer: null,
+    history: nextHistory,
+    lastMove: appliedMove,
+    cards: nextCards,
+  };
+
+  draft = checkZeroPieceEliminations(draft, events);
+  if (draft.finished) {
+    return { state: draft, events };
+  }
+
+  const drawLimitPlies = 30 * Math.max(2, draft.activePlayers.length);
+  if (nextQuietKingPlies >= drawLimitPlies && draft.activePlayers.length >= 2) {
     events.push({ type: 'draw', reason: 'draw_rule' });
     return {
       state: {
-        ...state,
-        board: nextBoard,
-        activePlayers: nextActive,
-        eliminatedPlayers: nextEliminated,
-        clocksMs: nextClocks,
-        lastMoveAt: nextClocks ? now : null,
-        quietKingPlies: nextQuietKingPlies,
-        capturedBy: nextCapturedBy,
-        drawOffer: null,
-        history: nextHistory,
-        lastMove: matched,
+        ...draft,
         finished: true,
         winner: null,
         endReason: 'draw_rule',
@@ -584,21 +913,444 @@ export function applyMove(
     };
   }
 
-  const draft: GameState = {
-    ...state,
-    board: nextBoard,
-    activePlayers: nextActive,
-    eliminatedPlayers: nextEliminated,
-    clocksMs: nextClocks,
-    lastMoveAt: nextClocks ? now : null,
-    quietKingPlies: nextQuietKingPlies,
-    capturedBy: nextCapturedBy,
-    drawOffer: null,
-    history: nextHistory,
-    lastMove: matched,
+  if (stayOnSamePlayer && draft.activePlayers.includes(playerColor)) {
+    return {
+      state: {
+        ...draft,
+        currentTurn: playerColor,
+      },
+      events,
+    };
+  }
+
+  return advanceAfterElimination(draft, playerColor, events, 'elimination', now, rng);
+}
+
+/**
+ * Activates a Disaster Card from a player's hand (validates ownership, removes from hand,
+ * applies visual/rare or physical field effect authoritatively).
+ */
+export function activateDisasterCard(
+  state: GameState,
+  playerColor: PlayerColor,
+  instanceId: string,
+  now = Date.now(),
+  rng: () => number = Math.random
+): StateTransitionResult {
+  if (state.finished) throw new Error('Game is already finished');
+  if (!state.cards?.enabled) throw new Error('Disaster cards are disabled');
+  if (!state.activePlayers.includes(playerColor)) {
+    throw new Error('Only active players can play disaster cards');
+  }
+
+  const hand = state.cards.hands[playerColor];
+  const idx = hand.findIndex((c) => c.instanceId === instanceId);
+  if (idx === -1) throw new Error('Card not found in hand');
+
+  const cardInst = hand[idx];
+  const nextCards = cloneCards(state.cards);
+  nextCards.hands[playerColor].splice(idx, 1);
+
+  return applyCardEffectById(
+    { ...state, cards: nextCards },
+    playerColor,
+    cardInst.cardId,
+    cardInst.instanceId,
+    now,
+    rng
+  );
+}
+
+/**
+ * Core effect engine for all 50 Disaster Cards (also exported for clean unit testing!).
+ */
+export function applyCardEffectById(
+  state: GameState,
+  playerColor: PlayerColor,
+  cardId: number,
+  instanceId: string,
+  now = Date.now(),
+  rng: () => number = Math.random
+): StateTransitionResult {
+  const def = getDisasterCardDef(cardId);
+  if (!def) throw new Error(`Unknown card id: ${cardId}`);
+
+  const cards = state.cards ? cloneCards(state.cards) : createInitialCardsState(true);
+  const nextBoard = cloneBoard(state.board);
+  const graph = getBoardGraph(state.mode);
+  const events: EngineEvent[] = [{ type: 'card_activated', color: playerColor, cardId }];
+
+  cards.lastActivation = {
+    id: `${instanceId}_${now}`,
+    cardId,
+    activatedBy: playerColor,
+    activatedAt: now,
   };
 
-  return advanceAfterElimination(draft, playerColor, events, 'elimination');
+  // Prune already-expired visual effects
+  cards.activeVisual = cards.activeVisual.filter((v) => v.expiresAt > now);
+
+  // ================= VISUAL & RARE VISUAL CARDS (#1..#30) =================
+  if (def.category === 'visual' || def.category === 'rare_visual') {
+    const durMs = (def.durationSec ?? 10) * 1000;
+    const visualEffect: ActiveVisualEffect = {
+      instanceId,
+      cardId,
+      activatedBy: playerColor,
+      startedAt: now,
+      expiresAt: now + durMs,
+    };
+
+    // Card #6 Mirage: pick 3-4 empty dark squares for fake phantom pieces
+    if (cardId === 6) {
+      const emptyDark = graph.cells
+        .filter((c) => !nextBoard[c.id])
+        .map((c) => c.id);
+      const count = Math.min(emptyDark.length, rng() < 0.5 ? 3 : 4);
+      const chosenCells = pickRandomItems(emptyDark, count, rng);
+      const colors = state.activePlayers;
+      visualEffect.miragePieces = chosenCells.map((cellId): MiragePiece => ({
+        cellId,
+        owner: colors[Math.floor(rng() * colors.length)] ?? 'white',
+        king: rng() < 0.25,
+      }));
+    }
+
+    // Replace existing same-card visual effect to reset timer cleanly
+    cards.activeVisual = cards.activeVisual.filter((v) => v.cardId !== cardId);
+    cards.activeVisual.push(visualEffect);
+
+    return {
+      state: { ...state, board: nextBoard, cards },
+      events,
+    };
+  }
+
+  // ================= PHYSICAL FIELD EVENTS (#31..#50) =================
+  const existingBlocked = new Set<number>();
+  for (const pe of cards.activePhysical) {
+    if (pe.cardId === 31 || pe.cardId === 44 || pe.cardId === 46) {
+      for (const c of pe.cells ?? []) existingBlocked.add(c);
+    }
+  }
+  const emptyDarkCells = graph.cells
+    .filter((c) => !nextBoard[c.id] && !existingBlocked.has(c.id))
+    .map((c) => c.id);
+
+  let nextTurnOrder = [...state.turnOrder];
+  let nextClocks = state.clocksMs ? { ...state.clocksMs } : null;
+
+  switch (cardId) {
+    case 31: {
+      // Sinkhole (2 rounds): 2 random empty dark cells collapse
+      const chosen = pickRandomItems(emptyDarkCells, 2, rng);
+      if (chosen.length > 0) {
+        cards.activePhysical.push({
+          instanceId,
+          cardId: 31,
+          activatedBy: playerColor,
+          startedAtRound: cards.completedRounds,
+          expiresAtRound: cards.completedRounds + 2,
+          cells: chosen,
+        });
+      }
+      break;
+    }
+
+    case 32: {
+      // Meteor (triggers after 1 full round): crosshair on 2 random dark cells
+      const allDark = graph.cells.map((c) => c.id);
+      const occupiedDark = allDark.filter((id) => Boolean(nextBoard[id]));
+      const pool = occupiedDark.length >= 2 ? occupiedDark : allDark;
+      const chosen = pickRandomItems(pool, 2, rng);
+      cards.activePhysical.push({
+        instanceId,
+        cardId: 32,
+        activatedBy: playerColor,
+        startedAtRound: cards.completedRounds,
+        expiresAtRound: cards.completedRounds + 2,
+        triggerAtRound: cards.completedRounds + 1,
+        triggered: false,
+        cells: chosen,
+      });
+      break;
+    }
+
+    case 33: {
+      // Freeze (1 round): 1 random piece per active player (never their only movable piece!)
+      const frozenIds: string[] = [];
+      for (const c of state.activePlayers) {
+        const ownedEntries = Object.entries(nextBoard)
+          .filter(([, p]) => p.owner === c)
+          .map(([cid, p]) => ({ cellId: Number(cid), piece: p }));
+        if (ownedEntries.length <= 1) continue;
+
+        const movableFroms = new Set(
+          getLegalMovesForState({ ...state, board: nextBoard, cards }, c).map((m) => m.from)
+        );
+        // Never freeze the sole movable piece of a player
+        const safeCandidates = ownedEntries.filter((entry) => {
+          if (movableFroms.size <= 1 && movableFroms.has(entry.cellId)) {
+            return false;
+          }
+          return true;
+        });
+        if (safeCandidates.length > 0) {
+          const picked = safeCandidates[Math.floor(rng() * safeCandidates.length)];
+          frozenIds.push(picked.piece.id);
+        }
+      }
+      if (frozenIds.length > 0) {
+        cards.activePhysical.push({
+          instanceId,
+          cardId: 33,
+          activatedBy: playerColor,
+          startedAtRound: cards.completedRounds,
+          expiresAtRound: cards.completedRounds + 1,
+          pieceIds: frozenIds,
+        });
+      }
+      break;
+    }
+
+    case 34: // Black Ice (1 round)
+    case 35: // Truce (1 round)
+    case 36: // Blood Harvest (2 rounds)
+    case 37: // Demotion (1 round)
+    case 40: // Center Vortex (2 rounds)
+    case 41: // Quarantine (2 rounds)
+    case 42: // Headwind (1 round)
+    case 48: // Double Step (1 round)
+    {
+      const rounds = def.durationRounds ?? 1;
+      cards.activePhysical = cards.activePhysical.filter((e) => e.cardId !== cardId);
+      cards.activePhysical.push({
+        instanceId,
+        cardId,
+        activatedBy: playerColor,
+        startedAtRound: cards.completedRounds,
+        expiresAtRound: cards.completedRounds + rounds,
+      });
+      break;
+    }
+
+    case 38: {
+      // Temp Crown (1 turn per active player): 1 random simple man per active player
+      const crownedIds: string[] = [];
+      for (const c of state.activePlayers) {
+        const men = Object.values(nextBoard).filter((p) => p.owner === c && !p.king);
+        if (men.length > 0) {
+          crownedIds.push(men[Math.floor(rng() * men.length)].id);
+        }
+      }
+      if (crownedIds.length > 0) {
+        cards.activePhysical.push({
+          instanceId,
+          cardId: 38,
+          activatedBy: playerColor,
+          startedAtRound: cards.completedRounds,
+          expiresAtRound: cards.completedRounds + 2,
+          pieceIds: crownedIds,
+          remainingPlayers: [...state.activePlayers],
+        });
+      }
+      break;
+    }
+
+    case 39: {
+      // Castling Swap (Instant): 2 random non-promoted men of different active players swap cells
+      const byOwner = new Map<PlayerColor, number[]>();
+      for (const [cidStr, p] of Object.entries(nextBoard)) {
+        const cid = Number(cidStr);
+        if (p.owner === 'neutral' || p.king) continue;
+        if (!state.activePlayers.includes(p.owner)) continue;
+        if (isPromotionCell(state.mode, p.owner, graph.cells[cid])) continue;
+        const arr = byOwner.get(p.owner) ?? [];
+        arr.push(cid);
+        byOwner.set(p.owner, arr);
+      }
+      const eligibleColors = Array.from(byOwner.keys());
+      if (eligibleColors.length >= 2) {
+        const [c1, c2] = pickRandomItems(eligibleColors, 2, rng);
+        const list1 = byOwner.get(c1)!;
+        const list2 = byOwner.get(c2)!;
+        const cell1 = list1[Math.floor(rng() * list1.length)];
+        const cell2 = list2[Math.floor(rng() * list2.length)];
+        const p1 = nextBoard[cell1];
+        const p2 = nextBoard[cell2];
+        // Ensure neither piece lands on its own promotion row
+        if (
+          !isPromotionCell(state.mode, c1, graph.cells[cell2]) &&
+          !isPromotionCell(state.mode, c2, graph.cells[cell1])
+        ) {
+          nextBoard[cell1] = p2;
+          nextBoard[cell2] = p1;
+        }
+      }
+      break;
+    }
+
+    case 43: {
+      // Tectonic Shift (Instant): all pieces on 1 random occupied row shift 1 dark cell diagonally if empty & not promotion
+      const sinkholes = extractCardModifiers(state, playerColor).sinkholes;
+      const rowsWithPieces = new Map<string, number[]>();
+      for (const cidStr of Object.keys(nextBoard)) {
+        const cid = Number(cidStr);
+        const cell = graph.cells[cid];
+        const key = `${cell.sector}:${cell.row}`;
+        const list = rowsWithPieces.get(key) ?? [];
+        list.push(cid);
+        rowsWithPieces.set(key, list);
+      }
+      const rowKeys = Array.from(rowsWithPieces.keys());
+      if (rowKeys.length > 0) {
+        const chosenRowKey = rowKeys[Math.floor(rng() * rowKeys.length)];
+        const cellIds = rowsWithPieces.get(chosenRowKey)!;
+        for (const cid of cellIds) {
+          const piece = nextBoard[cid];
+          if (!piece) continue;
+          const neighbors = graph.neighborsByCorner[cid].flat().map((n) => n.cellId);
+          const validTargets = neighbors.filter((nid) => {
+            if (nextBoard[nid] !== undefined || sinkholes.has(nid)) return false;
+            if (
+              piece.owner !== 'neutral' &&
+              isPromotionCell(state.mode, piece.owner, graph.cells[nid])
+            ) {
+              return false;
+            }
+            return true;
+          });
+          if (validTargets.length > 0) {
+            const target = validTargets[Math.floor(rng() * validTargets.length)];
+            delete nextBoard[cid];
+            nextBoard[target] = piece;
+          }
+        }
+      }
+      break;
+    }
+
+    case 44: {
+      // Portal (2 rounds): 2 random empty dark cells become paired teleporters
+      const chosen = pickRandomItems(emptyDarkCells, 2, rng);
+      if (chosen.length === 2) {
+        cards.activePhysical.push({
+          instanceId,
+          cardId: 44,
+          activatedBy: playerColor,
+          startedAtRound: cards.completedRounds,
+          expiresAtRound: cards.completedRounds + 2,
+          cells: chosen,
+        });
+      }
+      break;
+    }
+
+    case 45: {
+      // Blitz Rush (1 round): 7 seconds max per turn, auto random legal move on expire
+      cards.activePhysical = cards.activePhysical.filter((e) => e.cardId !== 45);
+      cards.activePhysical.push({
+        instanceId,
+        cardId: 45,
+        activatedBy: playerColor,
+        startedAtRound: cards.completedRounds,
+        expiresAtRound: cards.completedRounds + 1,
+      });
+      cards.turnDeadlineAt = now + BLITZ_TURN_LIMIT_MS;
+      break;
+    }
+
+    case 46: {
+      // Landmine (3 rounds): 1 visible mine on a random empty dark cell
+      const chosen = pickRandomItems(emptyDarkCells, 1, rng);
+      if (chosen.length === 1) {
+        cards.activePhysical.push({
+          instanceId,
+          cardId: 46,
+          activatedBy: playerColor,
+          startedAtRound: cards.completedRounds,
+          expiresAtRound: cards.completedRounds + 3,
+          cells: chosen,
+        });
+      }
+      break;
+    }
+
+    case 47: {
+      // Turn Reversal (Instant): 3p reverses turnOrder permanently; 2p swaps clock times
+      if (state.mode === '3p') {
+        nextTurnOrder = [nextTurnOrder[0], ...nextTurnOrder.slice(1).reverse()];
+      } else if (nextClocks) {
+        const tmp = nextClocks.white;
+        nextClocks = {
+          ...nextClocks,
+          white: nextClocks.black,
+          black: tmp,
+        };
+      }
+      break;
+    }
+
+    case 49: {
+      // Armor (1 round): 1 random piece per active player gets an invulnerable shield
+      const armoredIds: string[] = [];
+      for (const c of state.activePlayers) {
+        const owned = Object.values(nextBoard).filter((p) => p.owner === c);
+        if (owned.length > 0) {
+          armoredIds.push(owned[Math.floor(rng() * owned.length)].id);
+        }
+      }
+      if (armoredIds.length > 0) {
+        cards.activePhysical.push({
+          instanceId,
+          cardId: 49,
+          activatedBy: playerColor,
+          startedAtRound: cards.completedRounds,
+          expiresAtRound: cards.completedRounds + 1,
+          pieceIds: armoredIds,
+        });
+      }
+      break;
+    }
+
+    case 50: {
+      // Reinforcement (Instant): each active player with < 12 pieces gets 1 man on empty baseline (progress === 0)
+      const sinkholes = extractCardModifiers(state, playerColor).sinkholes;
+      const counts = countPiecesByColor(nextBoard);
+      const prefix: Record<PlayerColor, string> = { white: 'w', black: 'b', red: 'r' };
+      for (const c of state.activePlayers) {
+        if (counts[c] >= 12) continue;
+        const baselineEmpty = graph.cells
+          .filter(
+            (cell) =>
+              getCellProgress(state.mode, c, cell) === 0 &&
+              nextBoard[cell.id] === undefined &&
+              !sinkholes.has(cell.id)
+          )
+          .map((cell) => cell.id);
+        if (baselineEmpty.length > 0) {
+          const spawnCell = baselineEmpty[Math.floor(rng() * baselineEmpty.length)];
+          nextBoard[spawnCell] = {
+            id: `${prefix[c]}_rf_${cards.nextInstanceSeq++}`,
+            owner: c,
+            king: false,
+          };
+        }
+      }
+      break;
+    }
+  }
+
+  return {
+    state: {
+      ...state,
+      board: nextBoard,
+      turnOrder: nextTurnOrder,
+      clocksMs: nextClocks,
+      cards,
+    },
+    events,
+  };
 }
 
 export function applyResign(
@@ -618,7 +1370,6 @@ export function applyResign(
   const nextActive = state.activePlayers.filter((c) => c !== resigningColor);
   const nextEliminated = [...state.eliminatedPlayers, resigningColor];
 
-  // Update current turn clock up to resign moment
   const nextClocks = state.clocksMs ? { ...state.clocksMs } : null;
   if (nextClocks && state.lastMoveAt !== null) {
     const elapsed = Math.max(0, now - state.lastMoveAt);
@@ -647,11 +1398,9 @@ export function applyResign(
     };
   }
 
-  // 3p resignation: apply configured piece behavior (remove or convert to neutral)
   applyResignPiecePolicy(nextBoard, resigningColor, state.settings);
   events.push({ type: 'eliminated', color: resigningColor, reason: 'resign' });
 
-  // If the resigning player was NOT the current turn, keep current turn if still valid
   const draft: GameState = {
     ...state,
     board: nextBoard,
@@ -667,14 +1416,13 @@ export function applyResign(
     nextActive.length > 1 &&
     (state.settings.variant === 'giveaway' || state.settings.winCondition === 'last_standing')
   ) {
-    // Still verify currentTurn has legal moves (in case removing pieces left none)
-    const legal = getLegalMoves(draft.mode, draft.board, state.currentTurn, draft.settings);
+    const legal = getLegalMovesForState(draft, state.currentTurn);
     if (legal.length > 0) {
       return { state: draft, events };
     }
   }
 
-  return advanceAfterElimination(draft, resigningColor, events, 'resign');
+  return advanceAfterElimination(draft, resigningColor, events, 'resign', now);
 }
 
 export function applyDrawOffer(

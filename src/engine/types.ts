@@ -22,6 +22,9 @@ export interface RoomSettings {
   colorAssignment: ColorAssignment;
   showHints: boolean;
   chatEnabled: boolean;
+  disasterCardsEnabled?: boolean;
+  musicEnabled?: boolean;
+  musicQueue?: number[];
 }
 
 export const DEFAULT_ROOM_SETTINGS: RoomSettings = {
@@ -36,6 +39,9 @@ export const DEFAULT_ROOM_SETTINGS: RoomSettings = {
   colorAssignment: 'host',
   showHints: true,
   chatEnabled: true,
+  disasterCardsEnabled: true,
+  musicEnabled: true,
+  musicQueue: [],
 };
 
 export interface Point {
@@ -99,6 +105,66 @@ export interface DrawOffer {
   acceptedBy: PlayerColor[];
 }
 
+export interface CardInstance {
+  instanceId: string;
+  cardId: number;
+  dealtAtRound: number;
+}
+
+export interface MiragePiece {
+  cellId: number;
+  owner: PlayerColor;
+  king: boolean;
+}
+
+export interface ActiveVisualEffect {
+  instanceId: string;
+  cardId: number;
+  activatedBy: PlayerColor;
+  startedAt: number;
+  expiresAt: number;
+  miragePieces?: MiragePiece[];
+}
+
+export interface ActivePhysicalEffect {
+  instanceId: string;
+  cardId: number;
+  activatedBy: PlayerColor;
+  startedAtRound: number;
+  expiresAtRound: number;
+  cells?: number[];
+  pieceIds?: string[];
+  remainingPlayers?: PlayerColor[];
+  triggerAtRound?: number;
+  triggered?: boolean;
+}
+
+export interface CardActivationNotice {
+  id: string;
+  cardId: number;
+  activatedBy: PlayerColor;
+  activatedAt: number;
+}
+
+export interface DisasterCardsState {
+  enabled: boolean;
+  completedRounds: number;
+  roundMovesInCycle: number;
+  hands: Record<PlayerColor, CardInstance[]>;
+  activeVisual: ActiveVisualEffect[];
+  activePhysical: ActivePhysicalEffect[];
+  turnDeadlineAt: number | null;
+  doubleStepBonusRemaining: number;
+  lastActivation: CardActivationNotice | null;
+  nextInstanceSeq: number;
+}
+
+export interface MusicScheduleState {
+  enabled: boolean;
+  startedAt: number;
+  playlistOrder: number[];
+}
+
 export interface GameState {
   mode: GameMode;
   settings: RoomSettings;
@@ -119,12 +185,25 @@ export interface GameState {
   winner: PlayerColor | null;
   endReason: GameEndReason | null;
   lastMove: Move | null;
+  cards?: DisasterCardsState;
+  music?: MusicScheduleState;
 }
 
 export interface EngineEvent {
-  type: 'promoted' | 'eliminated' | 'resigned' | 'timeout' | 'winner' | 'draw';
+  type:
+    | 'promoted'
+    | 'eliminated'
+    | 'resigned'
+    | 'timeout'
+    | 'winner'
+    | 'draw'
+    | 'card_activated'
+    | 'cards_dealt'
+    | 'meteor_hit'
+    | 'mine_hit';
   color?: PlayerColor;
   reason?: GameEndReason;
+  cardId?: number;
 }
 
 export interface RoomPlayer {

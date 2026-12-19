@@ -159,3 +159,21 @@ export function findCellId(
   }
   return id;
 }
+
+/**
+ * Center zone cells for physical disaster cards (#40 Center Vortex, #41 Quarantine):
+ * - 2p (8x8): 4 central dark cells (rows 3..4, cols 2..5 -> d4, f4, c5, e5)
+ * - 3p (Hex): 6 central dark cells ringing center rosette O ((s,3,3) and (s,3,5) for s=0,1,2)
+ */
+export function getCenterCellIds(mode: GameMode): number[] {
+  const graph = getBoardGraph(mode);
+  if (mode === '2p') {
+    return graph.cells
+      .filter((c) => (c.row === 3 || c.row === 4) && c.col >= 2 && c.col <= 5)
+      .map((c) => c.id);
+  }
+  return graph.cells
+    .filter((c) => c.row === 3 && (c.col === 3 || c.col === 5))
+    .map((c) => c.id);
+}
+

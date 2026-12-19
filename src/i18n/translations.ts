@@ -145,6 +145,56 @@ export interface Translations {
   sysDraw: string;
   sysDrawOffered: string;
   sysDrawDeclined: string;
+  sysCardActivated: string;
+  sysCardsDealt: string;
+  sysMeteorHit: string;
+  sysMineHit: string;
+  // Chat media & GIFs
+  mediaGifTab: string;
+  mediaImageTab: string;
+  dropImageTitle: string;
+  dropImageHint: string;
+  imageTooLargeError: string;
+  gifSearchPlaceholder: string;
+  gifCatFavorites: string;
+  gifCatTrending: string;
+  gifCatGreetings: string;
+  gifCatReactions: string;
+  gifCatVictory: string;
+  gifCatLaugh: string;
+  gifCatAngry: string;
+  gifCatThinking: string;
+  gifCatCat: string;
+  gifNoFavorites: string;
+  gifNoResults: string;
+  gifLoading: string;
+  favoriteAdd: string;
+  favoriteRemove: string;
+  // Disaster Cards & Wiki
+  disasterCardsLabel: string;
+  cardsButton: string;
+  cardsHandEmpty: string;
+  cardsNextDeal: string;
+  cardsPlayHint: string;
+  cardsWikiTitle: string;
+  cardsWikiSearch: string;
+  cardsCatAll: string;
+  cardsCatVisual: string;
+  cardsCatRare: string;
+  cardsCatPhysical: string;
+  cardsActivatedBy: string;
+  cardsDoubleStepNotice: string;
+  cardsBlitzNotice: string;
+  // Music
+  musicLabel: string;
+  musicQueueLabel: string;
+  musicTrackSlot: string;
+  musicRandom: string;
+  musicAuthorPrefix: string;
+  musicMute: string;
+  musicUnmute: string;
+  musicLike: string;
+  musicUnlike: string;
 }
 
 export const TRANSLATIONS: Record<Locale, Translations> = {
@@ -283,6 +333,53 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
     sysDraw: 'Партия завершилась вничью',
     sysDrawOffered: '{name} предлагает ничью',
     sysDrawDeclined: '{name} отклонил ничью',
+    sysCardActivated: '{name} активировал карту: {card}',
+    sysCardsDealt: 'Всем активным игрокам выдана карта катастроф',
+    sysMeteorHit: 'Метеорит поразил цель!',
+    sysMineHit: '{name} подорвался на мине!',
+    mediaGifTab: 'GIF',
+    mediaImageTab: 'Картинка',
+    dropImageTitle: 'Перетащите фото или нажмите',
+    dropImageHint: 'PNG, JPG, WebP, GIF',
+    imageTooLargeError: 'Не удалось сжать изображение',
+    gifSearchPlaceholder: 'Поиск по всему каталогу GIF...',
+    gifCatFavorites: 'Избранное',
+    gifCatTrending: 'Тренды',
+    gifCatGreetings: 'Приветствия',
+    gifCatReactions: 'Реакции',
+    gifCatVictory: 'Победа / GG',
+    gifCatLaugh: 'Смех',
+    gifCatAngry: 'Ярость',
+    gifCatThinking: 'Раздумья',
+    gifCatCat: 'Коты',
+    gifNoFavorites: 'Наведите на GIF и нажмите ★ чтобы добавить в избранное',
+    gifNoResults: 'Ничего не найдено',
+    gifLoading: 'Загрузка GIF...',
+    favoriteAdd: 'В избранное',
+    favoriteRemove: 'Убрать из избранного',
+    disasterCardsLabel: 'Карты катастроф (каждые 3 круга)',
+    cardsButton: 'Карты',
+    cardsHandEmpty: 'Карт пока нет — раздача каждые 3 круга',
+    cardsNextDeal: 'До раздачи: {rounds} кр.',
+    cardsPlayHint: 'Нажмите на карту для активации',
+    cardsWikiTitle: 'Энциклопедия карт (50)',
+    cardsWikiSearch: 'Поиск по названию или эффекту...',
+    cardsCatAll: 'Все (50)',
+    cardsCatVisual: 'Визуальные (27)',
+    cardsCatRare: 'Редкие 60с · 5% (3)',
+    cardsCatPhysical: 'Поле (20)',
+    cardsActivatedBy: 'Активировал: {name}',
+    cardsDoubleStepNotice: 'Двойной шаг: сделайте 2-й тихий ход',
+    cardsBlitzNotice: 'Цейтнот: {sec}с',
+    musicLabel: 'Фоновая музыка',
+    musicQueueLabel: 'Очередь треков (4–48)',
+    musicTrackSlot: 'Трек #{n}',
+    musicRandom: 'Случайно',
+    musicAuthorPrefix: 'Автор:',
+    musicMute: 'Выключить музыку',
+    musicUnmute: 'Включить музыку',
+    musicLike: 'Нравится',
+    musicUnlike: 'Убрать лайк',
   },
   en: {
     brand: 'tri.draughts',
@@ -419,6 +516,53 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
     sysDraw: 'The game ended in a draw',
     sysDrawOffered: '{name} offered a draw',
     sysDrawDeclined: '{name} declined the draw',
+    sysCardActivated: '{name} activated card: {card}',
+    sysCardsDealt: 'Every active player received 1 disaster card',
+    sysMeteorHit: 'Meteor strike impacted the board!',
+    sysMineHit: '{name} stepped on a landmine!',
+    mediaGifTab: 'GIF',
+    mediaImageTab: 'Image',
+    dropImageTitle: 'Drop image or click to browse',
+    dropImageHint: 'PNG, JPG, WebP, GIF',
+    imageTooLargeError: 'Could not compress image',
+    gifSearchPlaceholder: 'Search full GIF catalog...',
+    gifCatFavorites: 'Favorites',
+    gifCatTrending: 'Trending',
+    gifCatGreetings: 'Greetings',
+    gifCatReactions: 'Reactions',
+    gifCatVictory: 'Victory / GG',
+    gifCatLaugh: 'Laugh',
+    gifCatAngry: 'Rage',
+    gifCatThinking: 'Thinking',
+    gifCatCat: 'Cats',
+    gifNoFavorites: 'Hover any GIF and click ★ to save it to Favorites',
+    gifNoResults: 'No GIFs found',
+    gifLoading: 'Loading GIFs...',
+    favoriteAdd: 'Add to favorites',
+    favoriteRemove: 'Remove from favorites',
+    disasterCardsLabel: 'Disaster Cards (every 3 rounds)',
+    cardsButton: 'Cards',
+    cardsHandEmpty: 'No cards yet — dealt every 3 rounds',
+    cardsNextDeal: 'Next deal: {rounds} rd',
+    cardsPlayHint: 'Click a card to activate it',
+    cardsWikiTitle: 'Disaster Cards Wiki (50)',
+    cardsWikiSearch: 'Search by name or effect...',
+    cardsCatAll: 'All (50)',
+    cardsCatVisual: 'Visual (27)',
+    cardsCatRare: 'Rare 60s · 5% (3)',
+    cardsCatPhysical: 'Physical (20)',
+    cardsActivatedBy: 'Activated by {name}',
+    cardsDoubleStepNotice: 'Double Step: make your 2nd quiet move',
+    cardsBlitzNotice: 'Blitz: {sec}s',
+    musicLabel: 'Background Music',
+    musicQueueLabel: 'Track Queue (4–48)',
+    musicTrackSlot: 'Track #{n}',
+    musicRandom: 'Random',
+    musicAuthorPrefix: 'Author:',
+    musicMute: 'Mute music',
+    musicUnmute: 'Unmute music',
+    musicLike: 'Like track',
+    musicUnlike: 'Unlike track',
   },
 };
 
